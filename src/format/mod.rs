@@ -249,6 +249,8 @@ pub fn output_as_with(
 	}
 }
 
+/// The closure is checked while opening and before every later write, the
+/// trailer's included.
 pub fn output_with_format_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
 	path_or_url: P,
 	format: format::Output,
@@ -259,26 +261,27 @@ where
 	F: FnMut() -> bool,
 {
 	unsafe {
-		let mut ps = avformat_alloc_context();
+		let mut ps = ptr::null_mut();
 		let path = from_os_str(path_or_url);
-		let mut opts = options.disown();
-
-		(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
 
 		match avformat_alloc_output_context2(&mut ps, format.as_ptr(), ptr::null_mut(), path.as_ptr()) {
 			0 => {
+				(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
+				// Wrapped before opening, so a failed open frees the context and the closure.
+				let output = context::Output::wrap(ps);
+				let mut opts = options.disown();
 				let res = avio_open2(
 					&mut (*ps).pb,
 					path.as_ptr(),
 					AVIO_FLAG_WRITE,
-					std::ptr::null(),
+					&(*ps).interrupt_callback,
 					&mut opts,
 				);
 
 				Dictionary::own(opts);
 
 				match res {
-					0 => Ok(context::Output::wrap(ps)),
+					0 => Ok(output),
 					e => Err(Error::from(e)),
 				}
 			}
