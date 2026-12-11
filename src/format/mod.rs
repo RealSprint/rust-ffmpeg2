@@ -249,6 +249,8 @@ pub fn output_as_with(
 	}
 }
 
+/// The closure is checked while opening and before every later write, the
+/// trailer's included.
 pub fn output_with_format_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
 	path_or_url: P,
 	format: format::Output,
@@ -256,34 +258,85 @@ pub fn output_with_format_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
 	closure: F,
 ) -> Result<context::Output, Error>
 where
-	F: FnMut() -> bool,
+	F: FnMut() -> bool + Send + 'static,
 {
 	unsafe {
-		let mut ps = avformat_alloc_context();
+		let mut ps = ptr::null_mut();
 		let path = from_os_str(path_or_url);
-		let mut opts = options.disown();
-
-		(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
 
 		match avformat_alloc_output_context2(&mut ps, format.as_ptr(), ptr::null_mut(), path.as_ptr()) {
 			0 => {
+				(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
+				// Wrapped before opening, so a failed open frees the context and the closure.
+				let output = context::Output::wrap(ps);
+				let mut opts = options.disown();
 				let res = avio_open2(
 					&mut (*ps).pb,
 					path.as_ptr(),
 					AVIO_FLAG_WRITE,
-					std::ptr::null(),
+					&(*ps).interrupt_callback,
 					&mut opts,
 				);
 
 				Dictionary::own(opts);
 
 				match res {
-					0 => Ok(context::Output::wrap(ps)),
+					0 => Ok(output),
 					e => Err(Error::from(e)),
 				}
 			}
 
 			e => Err(Error::from(e)),
 		}
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::{
+		net::TcpListener,
+		sync::{mpsc, Arc},
+		thread,
+		time::{Duration, Instant},
+	};
+
+	use super::{format::output, output_with_format_dictionary_and_interrupt};
+	use crate::{Dictionary, Error};
+
+	fn open_mpegts(url: &str, closure: impl FnMut() -> bool + Send + 'static) -> Result<super::context::Output, Error> {
+		let mpegts = output::by_name("mpegts").next().unwrap();
+		output_with_format_dictionary_and_interrupt(url, mpegts, Dictionary::new(), closure)
+	}
+
+	#[test]
+	fn interrupt_ends_an_open_that_waits_for_a_peer() {
+		let reservation = TcpListener::bind("127.0.0.1:0").unwrap();
+		let url = format!("tcp://{}?listen=1", reservation.local_addr().unwrap());
+		drop(reservation);
+		let (sender, receiver) = mpsc::channel();
+
+		thread::spawn(move || {
+			let started = Instant::now();
+			let result = open_mpegts(&url, move || started.elapsed() > Duration::from_millis(200));
+			let _ = sender.send(result.err());
+		});
+
+		let error = receiver
+			.recv_timeout(Duration::from_secs(3))
+			.expect("the open ignored the interrupt");
+		assert_eq!(error, Some(Error::Exit));
+	}
+
+	#[test]
+	fn closure_is_freed_with_the_output_and_after_a_failed_open() {
+		let file = std::env::temp_dir().join(format!("rust-ffmpeg2-interrupt-{}.ts", std::process::id()));
+		let token = Arc::new(());
+
+		for url in [file.to_str().unwrap(), "/nonexistent-directory/out.ts"] {
+			let held = token.clone();
+			drop(open_mpegts(url, move || Arc::strong_count(&held) == 0));
+			assert_eq!(Arc::strong_count(&token), 1, "{url}");
+		}
+		let _ = std::fs::remove_file(&file);
 	}
 }
