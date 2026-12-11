@@ -258,7 +258,7 @@ pub fn output_with_format_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
 	closure: F,
 ) -> Result<context::Output, Error>
 where
-	F: FnMut() -> bool,
+	F: FnMut() -> bool + Send + 'static,
 {
 	unsafe {
 		let mut ps = ptr::null_mut();
@@ -303,7 +303,7 @@ mod tests {
 	use super::{format::output, output_with_format_dictionary_and_interrupt};
 	use crate::{Dictionary, Error};
 
-	fn open_mpegts(url: &str, closure: impl FnMut() -> bool) -> Result<super::context::Output, Error> {
+	fn open_mpegts(url: &str, closure: impl FnMut() -> bool + Send + 'static) -> Result<super::context::Output, Error> {
 		let mpegts = output::by_name("mpegts").next().unwrap();
 		output_with_format_dictionary_and_interrupt(url, mpegts, Dictionary::new(), closure)
 	}
