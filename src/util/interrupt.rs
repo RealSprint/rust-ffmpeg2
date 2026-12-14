@@ -8,12 +8,9 @@ pub struct Interrupt {
 	pub interrupt: AVIOInterruptCB,
 }
 
-extern "C" fn callback<F>(opaque: *mut c_void) -> c_int
-where
-	F: FnMut() -> bool,
-{
+extern "C" fn callback(opaque: *mut c_void) -> c_int {
 	let result = panic::catch_unwind(|| unsafe {
-		let closure: &mut &mut F = &mut *(opaque as *mut &mut F);
+		let closure = &mut *(opaque as *mut Box<dyn FnMut() -> bool>);
 		closure()
 	});
 	match result {
@@ -28,7 +25,7 @@ where
 {
 	let opaque: Box<Box<dyn FnMut() -> bool>> = Box::new(opaque);
 	let interrupt_cb = AVIOInterruptCB {
-		callback: Some(callback::<F>),
+		callback: Some(callback),
 		opaque: Box::into_raw(opaque) as *mut c_void,
 	};
 	Interrupt {

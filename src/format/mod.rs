@@ -332,11 +332,17 @@ mod tests {
 		let file = std::env::temp_dir().join(format!("rust-ffmpeg2-interrupt-{}.ts", std::process::id()));
 		let token = Arc::new(());
 
-		for url in [file.to_str().unwrap(), "/nonexistent-directory/out.ts"] {
-			let held = token.clone();
-			drop(open_mpegts(url, move || Arc::strong_count(&held) == 0));
-			assert_eq!(Arc::strong_count(&token), 1, "{url}");
-		}
+		let held = token.clone();
+		let output =
+			open_mpegts(file.to_str().unwrap(), move || Arc::strong_count(&held) == 0).expect("temporary output should open");
+		assert_eq!(Arc::strong_count(&token), 2);
+		drop(output);
+		assert_eq!(Arc::strong_count(&token), 1);
+
+		let held = token.clone();
+		let result = open_mpegts("/nonexistent-directory/out.ts", move || Arc::strong_count(&held) == 0);
+		assert!(result.is_err());
+		assert_eq!(Arc::strong_count(&token), 1);
 		let _ = std::fs::remove_file(&file);
 	}
 }
