@@ -249,8 +249,8 @@ pub fn output_as_with(
 	}
 }
 
-/// The closure is checked while opening and before every later write, the
-/// trailer's included.
+/// The closure is checked while opening and at FFmpeg's blocking I/O points,
+/// the trailer's included; not for muxers that poll it from threads (`fifo`).
 pub fn output_with_format_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
 	path_or_url: P,
 	format: format::Output,
