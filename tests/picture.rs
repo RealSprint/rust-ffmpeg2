@@ -58,24 +58,6 @@ fn repeated_sei_payloads_borrow_the_frame() {
 	assert!(frame.new_side_data(Type::SeiUnregistered, 0).unwrap().data().is_empty());
 }
 
-#[test]
-fn extradata_excludes_padding_and_handles_missing_data() {
-	let mut ctx = Context::new();
-	assert!(ctx.extradata().is_empty());
-	unsafe {
-		let raw = ctx.as_mut_ptr();
-		(*raw).extradata_size = 2;
-		assert!(ctx.extradata().is_empty());
-		(*raw).extradata = ffmpeg::ffi::av_mallocz(2 + ffmpeg::ffi::AV_INPUT_BUFFER_PADDING_SIZE as usize).cast();
-		assert!(!(*raw).extradata.is_null());
-		(*raw).extradata.write(7);
-		assert_eq!(ctx.extradata(), &[7, 0]);
-		(*raw).extradata_size = -1;
-		assert!(ctx.extradata().is_empty());
-		(*raw).extradata_size = 2;
-	}
-}
-
 // Exercise opaque_ref through both codecs with actual B-frame
 // reordering.
 #[test]
@@ -91,12 +73,12 @@ fn copy_opaque_tracks_reordered_pictures() {
 	enc.set_format(Pixel::YUV420P);
 	enc.set_time_base(Some((1, 25)));
 	enc.set_max_b_frames(2);
-	enc.add_flags(Flags::COPY_OPAQUE);
+	enc.set_flags(Flags::COPY_OPAQUE);
 	let mut opts = Dictionary::new();
 	opts.set("x264-params", "b-adapt=0:scenecut=0:rc-lookahead=12");
 	let mut enc = enc.open_with(opts).unwrap();
 	let mut dec = Context::for_codec(&h264).decoder();
-	dec.add_flags(Flags::COPY_OPAQUE);
+	dec.set_flags(Flags::COPY_OPAQUE);
 	let mut dec = dec.open_as(h264).unwrap();
 
 	for pts in 0..8i64 {

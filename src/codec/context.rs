@@ -74,23 +74,6 @@ impl Context {
 		unsafe { media::Type::from((*self.as_ptr()).codec_type) }
 	}
 
-	/// Codec initialization bytes, excluding padding. Missing or empty data yields an empty slice.
-	pub fn extradata(&self) -> &[u8] {
-		// FFmpeg owns extradata_size readable bytes until the next context mutation.
-		unsafe {
-			let ctx = &*self.as_ptr();
-			if ctx.extradata.is_null() || ctx.extradata_size <= 0 {
-				return &[];
-			}
-			std::slice::from_raw_parts(ctx.extradata, ctx.extradata_size as usize)
-		}
-	}
-
-	/// Enable additional flags while preserving bits unknown to this wrapper.
-	pub fn add_flags(&mut self, value: Flags) {
-		unsafe { (*self.as_mut_ptr()).flags |= value.bits() as c_int }
-	}
-
 	pub fn set_flags(&mut self, value: Flags) {
 		unsafe {
 			(*self.as_mut_ptr()).flags = value.bits() as c_int;
