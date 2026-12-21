@@ -10,6 +10,8 @@ bitflags! {
 		const QSCALE          = AV_CODEC_FLAG_QSCALE;
 		const _4MV            = AV_CODEC_FLAG_4MV;
 		const OUTPUT_CORRUPT  = AV_CODEC_FLAG_OUTPUT_CORRUPT;
+		#[cfg(feature = "ffmpeg_6_0")]
+		const COPY_OPAQUE     = AV_CODEC_FLAG_COPY_OPAQUE;
 		const QPEL            = AV_CODEC_FLAG_QPEL;
 		const PASS1           = AV_CODEC_FLAG_PASS1;
 		const PASS2           = AV_CODEC_FLAG_PASS2;

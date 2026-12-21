@@ -205,6 +205,31 @@ impl Frame {
 		}
 	}
 
+	/// Iterate in frame order, including multiple entries of the same kind.
+	/// Payloads can outlive the iterator while the frame remains borrowed.
+	///
+	/// ```
+	/// # #[cfg(feature = "ffmpeg_4_4")]
+	/// fn uuids(frame: &ffmpeg::Frame) -> Vec<&[u8]> {
+	///     frame.side_data_iter()
+	///         .filter(|side| side.kind() == ffmpeg::frame::side_data::Type::SeiUnregistered)
+	///         .map(|side| side.data())
+	///         .filter(|bytes| bytes.len() >= 16)
+	///         .collect()
+	/// }
+	/// ```
+	pub fn side_data_iter(&self) -> impl Iterator<Item = SideData<'_>> {
+		// The frame owns the array and entries for the entire shared borrow.
+		let frame = unsafe { &*self.as_ptr() };
+		(0..frame.nb_side_data).filter_map(move |index| unsafe {
+			if frame.side_data.is_null() {
+				return None;
+			}
+			let ptr = *frame.side_data.add(index as usize);
+			(!ptr.is_null()).then(|| SideData::wrap(ptr))
+		})
+	}
+
 	#[inline]
 	pub fn side_data(&self, kind: side_data::Type) -> Option<SideData<'_>> {
 		unsafe {
@@ -224,15 +249,17 @@ impl Frame {
 			#[cfg(feature = "ffmpeg_5_0")]
 			let size = size as libc::size_t;
 			#[cfg(not(feature = "ffmpeg_5_0"))]
-			let size = size as libc::c_int;
+			let size = libc::c_int::try_from(size).ok()?;
 
 			let ptr = av_frame_new_side_data(self.as_mut_ptr(), kind.into(), size);
-
 			if ptr.is_null() {
-				None
-			} else {
-				Some(SideData::wrap(ptr))
+				return None;
 			}
+			// SideData::data exposes the new allocation as initialized bytes.
+			if size != 0 {
+				(*ptr).data.write_bytes(0, size as usize);
+			}
+			Some(SideData::wrap(ptr))
 		}
 	}
 

@@ -58,10 +58,35 @@ impl Packet {
 		}
 	}
 
+	/// Grow the payload, ignoring errors for compatibility. Prefer [Self::try_grow].
 	#[inline]
 	pub fn grow(&mut self, size: usize) {
+		let _ = self.try_grow(size);
+	}
+
+	/// Append zeroed bytes, returning FFmpeg allocation errors without truncating the size.
+	pub fn try_grow(&mut self, size: usize) -> Result<(), Error> {
+		let extra = c_int::try_from(size).map_err(|_| Error::from(-libc::EINVAL))?;
+		let old = self.size();
 		unsafe {
-			av_grow_packet(&mut self.0, size as c_int);
+			let result = av_grow_packet(&mut self.0, extra);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+			// FFmpeg initializes the padding but not the new payload bytes.
+			if size != 0 {
+				self.0.data.add(old).write_bytes(0, size);
+			}
+		}
+		Ok(())
+	}
+
+	/// Ensure that editing the payload cannot change another packet's data.
+	#[cfg(feature = "ffmpeg_4_0")]
+	pub fn make_writable(&mut self) -> Result<(), Error> {
+		match unsafe { av_packet_make_writable(&mut self.0) } {
+			0 => Ok(()),
+			e => Err(Error::from(e)),
 		}
 	}
 
@@ -229,7 +254,9 @@ impl Packet {
 				return Err(Error::InvalidData);
 			}
 
-			match av_interleaved_write_frame(format.as_mut_ptr(), self.as_ptr() as *mut _) {
+			// This muxer consumes its input. Keep shared borrows of self valid.
+			let mut packet = self.try_clone()?;
+			match av_interleaved_write_frame(format.as_mut_ptr(), packet.as_mut_ptr()) {
 				1 => Ok(true),
 				0 => Ok(false),
 				e => Err(Error::from(e)),
@@ -338,10 +365,11 @@ impl Clone for Packet {
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
+		// av_packet_ref requires a clean destination, including opaque_ref.
+		unsafe { av_packet_unref(&mut self.0) };
 		#[cfg(feature = "ffmpeg_4_0")]
 		unsafe {
 			av_packet_ref(&mut self.0, &source.0);
-			// av_packet_make_writable(&mut self.0);
 		}
 		#[cfg(not(feature = "ffmpeg_4_0"))]
 		unsafe {
