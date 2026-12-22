@@ -51,11 +51,21 @@ impl Packet {
 		packet
 	}
 
+	/// Shrink the payload, leaving it unchanged on error. Prefer [Self::try_shrink].
 	#[inline]
 	pub fn shrink(&mut self, size: usize) {
-		unsafe {
-			av_shrink_packet(&mut self.0, size as c_int);
+		let _ = self.try_shrink(size);
+	}
+
+	/// Truncate to `size` bytes. Equal or larger sizes are a no-op.
+	pub fn try_shrink(&mut self, size: usize) -> Result<(), Error> {
+		if size >= self.size() {
+			return Ok(());
 		}
+		// FFmpeg writes zero padding after the new end, even on shared buffers.
+		self.make_writable()?;
+		unsafe { av_shrink_packet(&mut self.0, size as c_int) };
+		Ok(())
 	}
 
 	/// Grow the payload, ignoring errors for compatibility. Prefer [Self::try_grow].
@@ -68,6 +78,9 @@ impl Packet {
 	pub fn try_grow(&mut self, size: usize) -> Result<(), Error> {
 		let extra = c_int::try_from(size).map_err(|_| Error::from(-libc::EINVAL))?;
 		let old = self.size();
+		// av_grow_packet can reuse shared storage when the allocation size
+		// (including padding and slack) stays the same.
+		self.make_writable()?;
 		unsafe {
 			let result = av_grow_packet(&mut self.0, extra);
 			if result < 0 {
@@ -87,6 +100,28 @@ impl Packet {
 		match unsafe { av_packet_make_writable(&mut self.0) } {
 			0 => Ok(()),
 			e => Err(Error::from(e)),
+		}
+	}
+
+	// Before FFmpeg 4.0, detach the payload without disturbing packet properties.
+	#[cfg(not(feature = "ffmpeg_4_0"))]
+	fn make_writable(&mut self) -> Result<(), Error> {
+		unsafe {
+			if !self.0.buf.is_null() && av_buffer_is_writable(self.0.buf) != 0 {
+				return Ok(());
+			}
+			let mut copy = Packet::empty();
+			let result = av_new_packet(&mut copy.0, self.0.size);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+			if self.0.size > 0 {
+				std::ptr::copy_nonoverlapping(self.0.data, copy.0.data, self.size());
+			}
+			// Both packets have the same size. Dropping copy releases the old buffer.
+			mem::swap(&mut self.0.buf, &mut copy.0.buf);
+			mem::swap(&mut self.0.data, &mut copy.0.data);
+			Ok(())
 		}
 	}
 
@@ -211,20 +246,22 @@ impl Packet {
 		}
 	}
 
+	/// Borrow the payload exclusively, copying shared storage if needed.
+	/// Returns None for missing data or if detaching the payload fails.
 	#[inline]
 	pub fn data_mut(&mut self) -> Option<&mut [u8]> {
-		unsafe {
-			if self.0.data.is_null() {
-				None
-			} else {
-				Some(slice::from_raw_parts_mut(self.0.data, self.0.size as usize))
-			}
+		if self.0.data.is_null() {
+			return None;
 		}
+		self.make_writable().ok()?;
+		unsafe { Some(slice::from_raw_parts_mut(self.0.data, self.size())) }
 	}
 
+	/// Release the current packet before reading, including on EOF or error.
 	#[inline]
 	pub fn read(&mut self, format: &mut format::context::Input) -> Result<(), Error> {
 		unsafe {
+			av_packet_unref(self.as_mut_ptr());
 			match av_read_frame(format.as_mut_ptr(), self.as_mut_ptr()) {
 				0 => Ok(()),
 				e => Err(Error::from(e)),
