@@ -129,3 +129,35 @@ fn try_shrink_preserves_properties_and_skips_non_shrinking_sizes() {
 	assert_eq!(copy.opaque_ref::<u32>(), Some(&17));
 	assert_eq!(original.data().unwrap(), b"abc");
 }
+
+#[test]
+fn growth_clears_old_payload_beyond_the_padding() {
+	let mut packet = Packet::copy(&[0x55; 100]);
+	packet.try_shrink(1).unwrap();
+	// Shrinking clears only the padding. Growing within the original allocation
+	// exposes bytes beyond it that would otherwise still contain 0x55.
+	packet.try_grow(80).unwrap();
+	let data = packet.data().unwrap();
+	assert_eq!(data[0], 0x55);
+	assert_eq!(&data[1..], &[0; 80]);
+}
+
+#[test]
+fn bitstream_filter_releases_reused_output() {
+	use ffmpeg::codec::{bitstream_filter::BitStreamFilter, Parameters};
+
+	let mut filter = BitStreamFilter::new("null", &Parameters::new()).unwrap();
+	let mut output = Packet::empty();
+	let marker = Arc::new(());
+	for i in 1..=5u8 {
+		let mut input = Packet::copy(&[i]);
+		input.set_opaque_ref(marker.clone()).unwrap();
+		filter.send_packet(input).unwrap();
+		filter.receive_packet(&mut output).unwrap();
+		assert_eq!(output.data().unwrap(), &[i]);
+		assert!(output.opaque_ref::<Arc<()>>().is_some());
+		assert_eq!(Arc::strong_count(&marker), 2);
+	}
+	assert!(filter.receive_packet(&mut output).is_err());
+	assert_eq!(Arc::strong_count(&marker), 1);
+}

@@ -132,6 +132,8 @@ impl Context {
 		unsafe {
 			if output.is_empty() {
 				output.alloc(self.output.format, input.samples(), self.output.channel_layout.clone());
+			} else {
+				output.make_writable()?;
 			}
 
 			match swr_convert_frame(self.as_mut_ptr(), output.as_mut_ptr(), input.as_ptr()) {
@@ -147,6 +149,10 @@ impl Context {
 	/// When there are no more internal frames `Ok(None)` will be returned.
 	pub fn flush(&mut self, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
 		output.set_rate(self.output.rate);
+
+		if !output.is_empty() {
+			output.make_writable()?;
+		}
 
 		unsafe {
 			match swr_convert_frame(self.as_mut_ptr(), output.as_mut_ptr(), ptr::null()) {

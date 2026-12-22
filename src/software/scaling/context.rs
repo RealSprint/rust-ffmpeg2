@@ -145,6 +145,8 @@ impl Context {
 			return Err(Error::OutputChanged);
 		}
 
+		// A filter graph may still hold the previous picture.
+		output.make_writable()?;
 		unsafe {
 			sws_scale(
 				self.as_mut_ptr(),

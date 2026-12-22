@@ -318,6 +318,9 @@ impl Clone for Frame {
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
+		if !self.is_empty() {
+			self.make_writable().expect("cannot make frame writable");
+		}
 		unsafe {
 			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
 			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());

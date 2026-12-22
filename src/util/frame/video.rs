@@ -311,6 +311,11 @@ impl Video {
 		}
 	}
 
+	/// Detaches shared buffers before returning a mutable slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
+	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn plane_mut<T: Component>(&mut self, index: usize) -> &mut [T] {
 		if index >= self.planes() {
@@ -321,6 +326,7 @@ impl Video {
 			panic!("unsupported type");
 		}
 
+		self.make_writable().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index] as *mut T,
@@ -343,12 +349,18 @@ impl Video {
 		}
 	}
 
+	/// Detaches shared buffers before returning a mutable slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
+	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn data_mut(&mut self, index: usize) -> &mut [u8] {
 		if index >= self.planes() {
 			panic!("out of bounds");
 		}
 
+		self.make_writable().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index],
@@ -359,10 +371,7 @@ impl Video {
 
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		self.0.clone_from(&source.0);
 	}
 }
 
@@ -394,10 +403,13 @@ impl Clone for Video {
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		self.0.clone_from(&source.0);
+	}
+}
+
+impl From<Video> for Frame {
+	fn from(frame: Video) -> Self {
+		frame.0
 	}
 }
 
