@@ -301,3 +301,61 @@ fn scaler_reuses_unique_storage_and_preserves_output_properties() {
 	assert_eq!(held.data(0)[0], 2);
 	assert_eq!(output.data(0)[0], 3);
 }
+
+#[test]
+fn mutable_views_write_into_caller_owned_memory() {
+	let mut memory = vec![7u8; 32 * 32 * 3];
+	let mut frame = Video::empty();
+	frame.set_format(Pixel::RGB24);
+	frame.set_width(32);
+	frame.set_height(32);
+	unsafe {
+		(*frame.as_mut_ptr()).data[0] = memory.as_mut_ptr();
+		(*frame.as_mut_ptr()).linesize[0] = 96;
+	}
+	frame.data_mut(0)[0] = 99;
+	assert_eq!(unsafe { memory.as_ptr().read() }, 99);
+
+	#[cfg(feature = "software-scaling")]
+	{
+		use ffmpeg::software::{scaler, scaling::Flags};
+		let mut scaler = scaler(Pixel::RGB24, Flags::BILINEAR, (32, 32), (32, 32)).unwrap();
+		scaler.run(&video(200), &mut frame).unwrap();
+		assert_eq!(frame.data(0).as_ptr(), memory.as_ptr());
+		assert_eq!(memory[0], 200);
+	}
+}
+
+#[test]
+fn empty_frames_can_be_cloned() {
+	let mut source = Video::empty();
+	source.set_pts(Some(42));
+	let mut dest = video(10);
+	assert!(source.clone().is_empty());
+	dest.clone_from(&source);
+	assert!(dest.is_empty());
+	assert_eq!(dest.pts(), Some(42));
+	dest.deep_clone(&source);
+	assert!(dest.is_empty());
+	assert!(Audio::empty().clone().is_empty());
+}
+
+#[cfg(feature = "resampling")]
+#[test]
+fn resampled_data_has_no_allocation_slack() {
+	use ffmpeg::software::resampler;
+
+	for format in [FORMAT, Sample::F32(Type::Planar)] {
+		for n in [480, 960, 1024] {
+			let mut context = resampler(
+				(FORMAT, ChannelLayout::MONO, 8000),
+				(format, ChannelLayout::STEREO, 8000),
+			)
+			.unwrap();
+			let mut output = Audio::empty();
+			context.run(&audio(10, n), &mut output).unwrap();
+			assert_eq!(output.samples(), n);
+			assert_eq!(output.data(0).len(), n * 4);
+		}
+	}
+}

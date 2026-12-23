@@ -145,7 +145,9 @@ impl Context {
 		unsafe {
 			// Scaling overwrites every pixel. Keep output properties but avoid
 			// copying the previous picture when the graph still references it.
-			if output.is_empty() || av_frame_is_writable(output.as_mut_ptr()) == 0 {
+			// Memory without a reference count belongs to the caller: write into it.
+			let shared = !(*output.as_ptr()).buf[0].is_null() && av_frame_is_writable(output.as_mut_ptr()) == 0;
+			if output.is_empty() || shared {
 				let mut next = frame::Video(frame::Frame::try_empty()?);
 				next.set_format(self.output.format);
 				next.set_width(self.output.width);

@@ -125,6 +125,10 @@ impl Context {
 	/// Convert the input into a freshly sized output frame. The previous
 	/// output's sample count does not limit how many samples can be emitted.
 	/// On success this replaces the entire output, including any old metadata.
+	///
+	/// The output can hold more samples than the input, even if `output` was
+	/// preallocated. Split it before sending it to an encoder with a fixed
+	/// frame size, such as AAC.
 	pub fn run(&mut self, input: &frame::Audio, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
 		self.convert(Some(input), output)
 	}
@@ -146,6 +150,21 @@ impl Context {
 			let result = swr_convert_frame(self.as_mut_ptr(), next.as_mut_ptr(), input);
 			if result < 0 {
 				return Err(Error::from(result));
+			}
+			// FFmpeg allocates room for a few extra samples. Leave them out of
+			// the line size, which is the length of Audio::data.
+			let raw = next.as_mut_ptr();
+			if (*raw).nb_samples > 0 {
+				let result = av_samples_get_buffer_size(
+					&mut (*raw).linesize[0],
+					next.channels() as i32,
+					(*raw).nb_samples,
+					self.output.format.into(),
+					0,
+				);
+				if result < 0 {
+					return Err(Error::from(result));
+				}
 			}
 		}
 		output.replace_with(next.0);

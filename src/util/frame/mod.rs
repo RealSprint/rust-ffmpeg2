@@ -301,6 +301,35 @@ impl Frame {
 		}
 	}
 
+	fn has_no_data(&self) -> bool {
+		unsafe { (*self.as_ptr()).buf[0].is_null() && self.is_empty() }
+	}
+
+	// Copy the properties of a frame that has no data yet.
+	fn clone_empty(&self) -> Result<Self, Error> {
+		let mut frame = Frame::try_empty()?;
+		unsafe {
+			let (dst, src) = (frame.as_mut_ptr(), self.as_ptr());
+			(*dst).format = (*src).format;
+			(*dst).width = (*src).width;
+			(*dst).height = (*src).height;
+			(*dst).nb_samples = (*src).nb_samples;
+			match av_frame_copy_props(dst, src) {
+				e if e < 0 => Err(Error::from(e)),
+				_ => Ok(frame),
+			}
+		}
+	}
+
+	// Detach shared buffers before a write. Memory without a reference count
+	// belongs to the caller, who expects writes to land there.
+	pub(crate) fn detach_shared(&mut self) -> Result<(), Error> {
+		if unsafe { (*self.as_ptr()).buf[0].is_null() } {
+			return Ok(());
+		}
+		self.make_writable()
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
 		unsafe {
@@ -311,6 +340,8 @@ impl Frame {
 
 			match av_frame_ref(frame.as_mut_ptr(), self.as_ptr()) {
 				0 => Ok(frame),
+				// Without buffers or dimensions there is nothing to reference.
+				e if e == AVERROR(libc::EINVAL) && self.has_no_data() => self.clone_empty(),
 				e => Err(Error::from(e)),
 			}
 		}

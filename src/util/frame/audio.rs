@@ -187,7 +187,7 @@ impl Audio {
 		} else {
 			self.samples()
 		};
-		self.make_writable().expect("cannot make frame writable");
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe { slice::from_raw_parts_mut((*self.as_mut_ptr()).data[index] as *mut T, len) }
 	}
 
@@ -211,7 +211,7 @@ impl Audio {
 			panic!("out of bounds");
 		}
 
-		self.make_writable().expect("cannot make frame writable");
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index],

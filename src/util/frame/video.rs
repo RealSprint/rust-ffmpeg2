@@ -326,7 +326,7 @@ impl Video {
 			panic!("unsupported type");
 		}
 
-		self.make_writable().expect("cannot make frame writable");
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index] as *mut T,
@@ -360,7 +360,7 @@ impl Video {
 			panic!("out of bounds");
 		}
 
-		self.make_writable().expect("cannot make frame writable");
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index],
@@ -373,7 +373,9 @@ impl Video {
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
 		let mut copy = source.0.clone();
-		copy.make_writable().expect("cannot copy video frame");
+		if !copy.is_empty() {
+			copy.make_writable().expect("cannot copy video frame");
+		}
 		self.0.replace_with(copy);
 	}
 }
