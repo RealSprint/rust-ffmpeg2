@@ -134,21 +134,33 @@ impl Context {
 			return Err(Error::InputChanged);
 		}
 
-		if output.is_empty() {
-			output.alloc(self.output.format, self.output.width, self.output.height);
-		}
-
-		if output.format() != self.output.format
-			|| output.width() != self.output.width
-			|| output.height() != self.output.height
+		if !output.is_empty()
+			&& (output.format() != self.output.format
+				|| output.width() != self.output.width
+				|| output.height() != self.output.height)
 		{
 			return Err(Error::OutputChanged);
 		}
 
-		// A filter graph may still hold the previous picture.
-		output.make_writable()?;
 		unsafe {
-			sws_scale(
+			// Scaling overwrites every pixel. Keep output properties but avoid
+			// copying the previous picture when the graph still references it.
+			if output.is_empty() || av_frame_is_writable(output.as_mut_ptr()) == 0 {
+				let mut next = frame::Video(frame::Frame::try_empty()?);
+				next.set_format(self.output.format);
+				next.set_width(self.output.width);
+				next.set_height(self.output.height);
+				let result = av_frame_get_buffer(next.as_mut_ptr(), 32);
+				if result < 0 {
+					return Err(Error::from(result));
+				}
+				let result = av_frame_copy_props(next.as_mut_ptr(), output.as_ptr());
+				if result < 0 {
+					return Err(Error::from(result));
+				}
+				output.replace_with(next.0);
+			}
+			let result = sws_scale(
 				self.as_mut_ptr(),
 				(*input.as_ptr()).data.as_ptr() as *const *const _,
 				(*input.as_ptr()).linesize.as_ptr() as *const _,
@@ -157,6 +169,9 @@ impl Context {
 				(*output.as_mut_ptr()).data.as_ptr() as *const *mut _,
 				(*output.as_mut_ptr()).linesize.as_ptr() as *mut _,
 			);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
 		}
 
 		Ok(())

@@ -40,12 +40,15 @@ impl Frame {
 
 	#[inline(always)]
 	pub fn empty() -> Self {
-		unsafe {
-			Frame {
-				ptr: av_frame_alloc(),
-				_own: true,
-			}
+		Self::try_empty().expect("cannot allocate frame")
+	}
+
+	pub(crate) fn try_empty() -> Result<Self, Error> {
+		let ptr = unsafe { av_frame_alloc() };
+		if ptr.is_null() {
+			return Err(Error::from(-libc::ENOMEM));
 		}
+		Ok(Frame { ptr, _own: true })
 	}
 
 	#[inline(always)]
@@ -290,13 +293,21 @@ impl Frame {
 		}
 	}
 
+	// Preserve the AVFrame address, including when wrapping a caller-owned frame.
+	pub(crate) fn replace_with(&mut self, mut next: Frame) {
+		unsafe {
+			av_frame_unref(self.as_mut_ptr());
+			av_frame_move_ref(self.as_mut_ptr(), next.as_mut_ptr());
+		}
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
 		unsafe {
 			// This doesn't use av_frame_clone, because it masks
 			// any av_frame_ref errors by returning a null pointer.
 
-			let mut frame = Frame::empty();
+			let mut frame = Frame::try_empty()?;
 
 			match av_frame_ref(frame.as_mut_ptr(), self.as_ptr()) {
 				0 => Ok(frame),
@@ -309,22 +320,14 @@ impl Frame {
 impl Clone for Frame {
 	#[inline]
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Frame::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		self.try_clone().expect("cannot clone frame")
 	}
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		if !self.is_empty() {
-			self.make_writable().expect("cannot make frame writable");
-		}
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		// Create the complete reference before releasing the old one. This
+		// replaces dimensions, buffers, side data and opaque_ref together.
+		self.replace_with(source.clone());
 	}
 }
 

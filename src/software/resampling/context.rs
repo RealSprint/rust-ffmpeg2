@@ -122,45 +122,34 @@ impl Context {
 		}
 	}
 
-	/// Run the resampler from the given input to the given output.
-	///
-	/// When there are internal frames to process it will return `Ok(Some(Delay {
-	/// .. }))`.
+	/// Convert the input into a freshly sized output frame. The previous
+	/// output's sample count does not limit how many samples can be emitted.
+	/// On success this replaces the entire output, including any old metadata.
 	pub fn run(&mut self, input: &frame::Audio, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
-		output.set_rate(self.output.rate);
-
-		unsafe {
-			if output.is_empty() {
-				output.alloc(self.output.format, input.samples(), self.output.channel_layout.clone());
-			} else {
-				output.make_writable()?;
-			}
-
-			match swr_convert_frame(self.as_mut_ptr(), output.as_mut_ptr(), input.as_ptr()) {
-				0 => Ok(self.delay()),
-
-				e => Err(Error::from(e)),
-			}
-		}
+		self.convert(Some(input), output)
 	}
 
-	/// Convert one of the remaining internal frames.
-	///
-	/// When there are no more internal frames `Ok(None)` will be returned.
+	/// Drain delayed samples into a fresh frame, even after a zero-sample output.
 	pub fn flush(&mut self, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
-		output.set_rate(self.output.rate);
+		self.convert(None, output)
+	}
 
-		if !output.is_empty() {
-			output.make_writable()?;
-		}
-
+	fn convert(&mut self, input: Option<&frame::Audio>, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
+		// With no backing buffer, swr_convert_frame allocates for the current
+		// rate ratio and delay. A populated frame's nb_samples is a hard cap.
+		let mut next = frame::Audio(frame::Frame::try_empty()?);
+		next.set_rate(self.output.rate);
+		next.set_format(self.output.format);
+		next.set_channel_layout(self.output.channel_layout.clone());
 		unsafe {
-			match swr_convert_frame(self.as_mut_ptr(), output.as_mut_ptr(), ptr::null()) {
-				0 => Ok(self.delay()),
-
-				e => Err(Error::from(e)),
+			let input = input.map_or(ptr::null(), |frame| frame.as_ptr());
+			let result = swr_convert_frame(self.as_mut_ptr(), next.as_mut_ptr(), input);
+			if result < 0 {
+				return Err(Error::from(result));
 			}
 		}
+		output.replace_with(next.0);
+		Ok(self.delay())
 	}
 }
 

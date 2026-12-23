@@ -311,11 +311,11 @@ impl Video {
 		}
 	}
 
-	/// Detaches shared buffers before returning a mutable slice.
+	/// Detaching shared buffers can change the stride. Call `make_writable()`
+	/// before reading `stride()` to calculate row offsets for this slice.
 	///
 	/// # Panics
 	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
-	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn plane_mut<T: Component>(&mut self, index: usize) -> &mut [T] {
 		if index >= self.planes() {
@@ -349,11 +349,11 @@ impl Video {
 		}
 	}
 
-	/// Detaches shared buffers before returning a mutable slice.
+	/// Detaching shared buffers can change the stride. Call `make_writable()`
+	/// before reading `stride()` to calculate row offsets for this slice.
 	///
 	/// # Panics
 	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
-	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn data_mut(&mut self, index: usize) -> &mut [u8] {
 		if index >= self.planes() {
@@ -369,9 +369,12 @@ impl Video {
 		}
 	}
 
+	/// Copy the source picture into independent pixel storage.
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
-		self.0.clone_from(&source.0);
+		let mut copy = source.0.clone();
+		copy.make_writable().expect("cannot copy video frame");
+		self.0.replace_with(copy);
 	}
 }
 
@@ -394,11 +397,7 @@ impl DerefMut for Video {
 impl Clone for Video {
 	#[inline]
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Video::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		Self(self.0.clone())
 	}
 
 	#[inline]

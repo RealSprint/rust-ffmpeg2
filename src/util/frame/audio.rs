@@ -248,11 +248,7 @@ impl ::std::fmt::Debug for Audio {
 
 impl Clone for Audio {
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Audio::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		Self(self.0.clone())
 	}
 
 	fn clone_from(&mut self, source: &Self) {

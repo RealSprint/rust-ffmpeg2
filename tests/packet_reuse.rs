@@ -161,3 +161,22 @@ fn bitstream_filter_releases_reused_output() {
 	assert!(filter.receive_packet(&mut output).is_err());
 	assert_eq!(Arc::strong_count(&marker), 1);
 }
+
+#[test]
+fn empty_packet_stays_a_decoder_flush_packet() {
+	use ffmpeg::{codec::Context, decoder};
+	for grow in [false, true] {
+		let mut packet = Packet::empty();
+		if grow {
+			packet.try_grow(0).unwrap();
+		}
+		else {
+			packet.make_writable().unwrap();
+		}
+		assert!(packet.data().is_none());
+		if let Some(codec) = decoder::find_by_name("h264") {
+			let mut decoder = Context::for_codec(&codec).decoder().open_as(codec).unwrap();
+			decoder.send_packet(&packet).unwrap();
+		}
+	}
+}

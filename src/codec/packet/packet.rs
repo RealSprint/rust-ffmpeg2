@@ -76,6 +76,9 @@ impl Packet {
 
 	/// Append zeroed bytes, returning FFmpeg allocation errors without truncating the size.
 	pub fn try_grow(&mut self, size: usize) -> Result<(), Error> {
+		if size == 0 {
+			return Ok(());
+		}
 		let extra = c_int::try_from(size).map_err(|_| Error::from(-libc::EINVAL))?;
 		let old = self.size();
 		// av_grow_packet can reuse shared storage when the allocation size
@@ -87,9 +90,7 @@ impl Packet {
 				return Err(Error::from(result));
 			}
 			// FFmpeg initializes the padding but not the new payload bytes.
-			if size != 0 {
-				self.0.data.add(old).write_bytes(0, size);
-			}
+			self.0.data.add(old).write_bytes(0, size);
 		}
 		Ok(())
 	}
@@ -97,6 +98,10 @@ impl Packet {
 	/// Ensure that editing the payload cannot change another packet's data.
 	#[cfg(feature = "ffmpeg_4_0")]
 	pub fn make_writable(&mut self) -> Result<(), Error> {
+		// A decoder flush packet must retain its null data pointer.
+		if self.0.data.is_null() {
+			return Ok(());
+		}
 		match unsafe { av_packet_make_writable(&mut self.0) } {
 			0 => Ok(()),
 			e => Err(Error::from(e)),
@@ -106,6 +111,9 @@ impl Packet {
 	// Before FFmpeg 4.0, detach the payload without disturbing packet properties.
 	#[cfg(not(feature = "ffmpeg_4_0"))]
 	fn make_writable(&mut self) -> Result<(), Error> {
+		if self.0.data.is_null() {
+			return Ok(());
+		}
 		unsafe {
 			if !self.0.buf.is_null() && av_buffer_is_writable(self.0.buf) != 0 {
 				return Ok(());
