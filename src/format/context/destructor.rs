@@ -1,4 +1,4 @@
-use crate::ffi::*;
+use crate::{ffi::*, util::interrupt};
 
 #[derive(Copy, Clone, Debug)]
 pub enum Mode {
@@ -39,10 +39,7 @@ impl Drop for Destructor {
 				}
 			}
 
-			if !opaque.is_null() {
-				let closure: Box<Box<dyn FnMut() -> bool>> = Box::from_raw(opaque as *mut _);
-				drop(closure);
-			}
+			interrupt::free(opaque);
 		}
 	}
 }
