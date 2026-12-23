@@ -127,16 +127,7 @@ pub fn input_with_interrupt<P: AsRef<OsStr>>(
 	path_or_url: P,
 	closure: impl FnMut() -> bool,
 ) -> Result<context::Input, Error> {
-	unsafe {
-		let mut ps = avformat_alloc_context();
-		let path = from_os_str(path_or_url);
-		(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
-
-		match avformat_open_input(&mut ps, path.as_ptr(), ptr::null(), ptr::null_mut()) {
-			0 => Ok(context::Input::wrap(ps)),
-			e => Err(Error::from(e)),
-		}
-	}
+	unsafe { open_input_with_interrupt(path_or_url, ptr::null(), Dictionary::new(), closure) }
 }
 
 pub fn input_with_dictionary_and_interrupt<P: AsRef<OsStr>, F>(
@@ -149,20 +140,36 @@ where
 	F: FnMut() -> bool,
 {
 	unsafe {
-		let mut ps = avformat_alloc_context();
-		(*ps).interrupt_callback = interrupt::new(Box::new(closure)).interrupt;
-		let path = from_os_str(path_or_url);
 		let format = CString::new(format).unwrap();
-
 		let input_format = av_find_input_format(format.as_ptr());
-		let mut opts = options.disown();
-		let res = avformat_open_input(&mut ps, path.as_ptr(), input_format, &mut opts);
 
-		Dictionary::own(opts);
+		open_input_with_interrupt(path_or_url, input_format, options, closure)
+	}
+}
 
-		match res {
-			0 => Ok(context::Input::wrap(ps)),
-			e => Err(Error::from(e)),
+/// A null `format` is probed for.
+unsafe fn open_input_with_interrupt(
+	path_or_url: impl AsRef<OsStr>,
+	format: *const AVInputFormat,
+	options: Dictionary,
+	closure: impl FnMut() -> bool,
+) -> Result<context::Input, Error> {
+	let path = from_os_str(path_or_url);
+	let mut ps = avformat_alloc_context();
+	let interrupt = interrupt::new(Box::new(closure)).interrupt;
+	(*ps).interrupt_callback = interrupt;
+
+	let mut opts = options.disown();
+	let res = avformat_open_input(&mut ps, path.as_ptr(), format, &mut opts);
+
+	Dictionary::own(opts);
+
+	match res {
+		0 => Ok(context::Input::wrap(ps)),
+		e => {
+			// A failed open has already freed the context, but not the closure.
+			interrupt::free(interrupt.opaque);
+			Err(Error::from(e))
 		}
 	}
 }
@@ -295,13 +302,19 @@ where
 mod tests {
 	use std::{
 		net::TcpListener,
-		sync::{mpsc, Arc},
+		sync::{
+			atomic::{AtomicBool, Ordering},
+			mpsc, Arc,
+		},
 		thread,
 		time::{Duration, Instant},
 	};
 
-	use super::{format::output, output_with_format_dictionary_and_interrupt};
-	use crate::{Dictionary, Error};
+	use super::{
+		format::output, input_with_dictionary_and_interrupt, input_with_interrupt,
+		output_with_format_dictionary_and_interrupt,
+	};
+	use crate::{Dictionary, Error, Packet};
 
 	fn open_mpegts(url: &str, closure: impl FnMut() -> bool + Send + 'static) -> Result<super::context::Output, Error> {
 		let mpegts = output::by_name("mpegts").next().unwrap();
@@ -343,6 +356,90 @@ mod tests {
 		let result = open_mpegts("/nonexistent-directory/out.ts", move || Arc::strong_count(&held) == 0);
 		assert!(result.is_err());
 		assert_eq!(Arc::strong_count(&token), 1);
+		let _ = std::fs::remove_file(&file);
+	}
+
+	type OpenInput = fn(&str, Box<dyn FnMut() -> bool>) -> Result<super::context::Input, Error>;
+
+	const INPUT_OPENERS: [OpenInput; 2] = [
+		|url, closure| input_with_interrupt(url, closure),
+		|url, closure| input_with_dictionary_and_interrupt(url, "wav", Dictionary::new(), closure),
+	];
+
+	/// Silence as 8 kHz mono 16-bit PCM, more than an open reads ahead.
+	fn wav() -> Vec<u8> {
+		const DATA_SIZE: u32 = 512_000;
+		let mut wav = Vec::new();
+		wav.extend(b"RIFF");
+		wav.extend((36 + DATA_SIZE).to_le_bytes());
+		wav.extend(b"WAVEfmt ");
+		wav.extend(16u32.to_le_bytes());
+		wav.extend(1u16.to_le_bytes());
+		wav.extend(1u16.to_le_bytes());
+		wav.extend(8_000u32.to_le_bytes());
+		wav.extend(16_000u32.to_le_bytes());
+		wav.extend(2u16.to_le_bytes());
+		wav.extend(16u16.to_le_bytes());
+		wav.extend(b"data");
+		wav.extend(DATA_SIZE.to_le_bytes());
+		wav.resize(44 + DATA_SIZE as usize, 0);
+		wav
+	}
+
+	#[test]
+	fn closure_is_freed_with_the_input_and_after_a_failed_open() {
+		let directory = std::env::temp_dir();
+		let valid = directory.join(format!("rust-ffmpeg2-interrupt-{}.wav", std::process::id()));
+		let invalid = directory.join(format!("rust-ffmpeg2-interrupt-{}.txt", std::process::id()));
+		std::fs::write(&valid, wav()).unwrap();
+		std::fs::write(&invalid, "not a media file").unwrap();
+
+		for open in INPUT_OPENERS {
+			let token = Arc::new(());
+
+			let held = token.clone();
+			let input = open(valid.to_str().unwrap(), Box::new(move || Arc::strong_count(&held) == 0))
+				.expect("temporary input should open");
+			assert_eq!(Arc::strong_count(&token), 2);
+			drop(input);
+			assert_eq!(Arc::strong_count(&token), 1);
+
+			// The first fails before there is any I/O, the second with the file open.
+			for url in ["/nonexistent-directory/in.wav", invalid.to_str().unwrap()] {
+				let held = token.clone();
+				let result = open(url, Box::new(move || Arc::strong_count(&held) == 0));
+				assert!(result.is_err());
+				assert_eq!(Arc::strong_count(&token), 1, "after failing to open {url}");
+			}
+		}
+
+		let _ = std::fs::remove_file(&valid);
+		let _ = std::fs::remove_file(&invalid);
+	}
+
+	#[test]
+	fn input_closure_outlives_a_failure_after_the_open() {
+		let file = std::env::temp_dir().join(format!("rust-ffmpeg2-interrupted-read-{}.wav", std::process::id()));
+		std::fs::write(&file, wav()).unwrap();
+
+		for open in INPUT_OPENERS {
+			let interrupted = Arc::new(AtomicBool::new(false));
+
+			let held = interrupted.clone();
+			let mut input = open(file.to_str().unwrap(), Box::new(move || held.load(Ordering::Relaxed)))
+				.expect("temporary input should open");
+			interrupted.store(true, Ordering::Relaxed);
+			let error = loop {
+				if let Err(error) = Packet::empty().read(&mut input) {
+					break error;
+				}
+			};
+			assert_eq!(error, Error::Exit);
+			assert_eq!(Arc::strong_count(&interrupted), 2);
+			drop(input);
+			assert_eq!(Arc::strong_count(&interrupted), 1);
+		}
+
 		let _ = std::fs::remove_file(&file);
 	}
 }

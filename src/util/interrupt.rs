@@ -32,3 +32,11 @@ where
 		interrupt: interrupt_cb,
 	}
 }
+
+/// Frees the closure behind the `opaque` of a callback made by [`new`], if
+/// there is one. Nothing may call the callback any more.
+pub(crate) unsafe fn free(opaque: *mut c_void) {
+	if !opaque.is_null() {
+		drop(Box::from_raw(opaque as *mut Box<dyn FnMut() -> bool>));
+	}
+}
