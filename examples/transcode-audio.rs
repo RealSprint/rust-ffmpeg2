@@ -88,8 +88,9 @@ fn transcoder<P: AsRef<Path>>(
 	}
 
 	encoder.set_sample_rate(decoder.sample_rate());
+	let channels = channel_layout.channels();
 	encoder.set_channel_layout(channel_layout);
-	encoder.set_channels(channel_layout.channels());
+	encoder.set_channels(channels);
 	encoder.set_format(codec.formats().expect("unknown supported formats").next().unwrap());
 	encoder.set_bit_rate(decoder.bit_rate());
 	encoder.set_max_bit_rate(decoder.max_bit_rate());

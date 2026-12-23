@@ -40,12 +40,15 @@ impl Frame {
 
 	#[inline(always)]
 	pub fn empty() -> Self {
-		unsafe {
-			Frame {
-				ptr: av_frame_alloc(),
-				_own: true,
-			}
+		Self::try_empty().expect("cannot allocate frame")
+	}
+
+	pub(crate) fn try_empty() -> Result<Self, Error> {
+		let ptr = unsafe { av_frame_alloc() };
+		if ptr.is_null() {
+			return Err(Error::from(-libc::ENOMEM));
 		}
+		Ok(Frame { ptr, _own: true })
 	}
 
 	#[inline(always)]
@@ -205,6 +208,31 @@ impl Frame {
 		}
 	}
 
+	/// Iterate in frame order, including multiple entries of the same kind.
+	/// Payloads can outlive the iterator while the frame remains borrowed.
+	///
+	/// ```
+	/// # #[cfg(feature = "ffmpeg_4_4")]
+	/// fn uuids(frame: &ffmpeg::Frame) -> Vec<&[u8]> {
+	///     frame.side_data_iter()
+	///         .filter(|side| side.kind() == ffmpeg::frame::side_data::Type::SeiUnregistered)
+	///         .map(|side| side.data())
+	///         .filter(|bytes| bytes.len() >= 16)
+	///         .collect()
+	/// }
+	/// ```
+	pub fn side_data_iter(&self) -> impl Iterator<Item = SideData<'_>> {
+		// The frame owns the array and entries for the entire shared borrow.
+		let frame = unsafe { &*self.as_ptr() };
+		(0..frame.nb_side_data).filter_map(move |index| unsafe {
+			if frame.side_data.is_null() {
+				return None;
+			}
+			let ptr = *frame.side_data.add(index as usize);
+			(!ptr.is_null()).then(|| SideData::wrap(ptr))
+		})
+	}
+
 	#[inline]
 	pub fn side_data(&self, kind: side_data::Type) -> Option<SideData<'_>> {
 		unsafe {
@@ -224,15 +252,17 @@ impl Frame {
 			#[cfg(feature = "ffmpeg_5_0")]
 			let size = size as libc::size_t;
 			#[cfg(not(feature = "ffmpeg_5_0"))]
-			let size = size as libc::c_int;
+			let size = libc::c_int::try_from(size).ok()?;
 
 			let ptr = av_frame_new_side_data(self.as_mut_ptr(), kind.into(), size);
-
 			if ptr.is_null() {
-				None
-			} else {
-				Some(SideData::wrap(ptr))
+				return None;
 			}
+			// SideData::data exposes the new allocation as initialized bytes.
+			if size != 0 {
+				(*ptr).data.write_bytes(0, size as usize);
+			}
+			Some(SideData::wrap(ptr))
 		}
 	}
 
@@ -263,16 +293,55 @@ impl Frame {
 		}
 	}
 
+	// Preserve the AVFrame address, including when wrapping a caller-owned frame.
+	pub(crate) fn replace_with(&mut self, mut next: Frame) {
+		unsafe {
+			av_frame_unref(self.as_mut_ptr());
+			av_frame_move_ref(self.as_mut_ptr(), next.as_mut_ptr());
+		}
+	}
+
+	fn has_no_data(&self) -> bool {
+		unsafe { (*self.as_ptr()).buf[0].is_null() && self.is_empty() }
+	}
+
+	// Copy the properties of a frame that has no data yet.
+	fn clone_empty(&self) -> Result<Self, Error> {
+		let mut frame = Frame::try_empty()?;
+		unsafe {
+			let (dst, src) = (frame.as_mut_ptr(), self.as_ptr());
+			(*dst).format = (*src).format;
+			(*dst).width = (*src).width;
+			(*dst).height = (*src).height;
+			(*dst).nb_samples = (*src).nb_samples;
+			match av_frame_copy_props(dst, src) {
+				e if e < 0 => Err(Error::from(e)),
+				_ => Ok(frame),
+			}
+		}
+	}
+
+	// Detach shared buffers before a write. Memory without a reference count
+	// belongs to the caller, who expects writes to land there.
+	pub(crate) fn detach_shared(&mut self) -> Result<(), Error> {
+		if unsafe { (*self.as_ptr()).buf[0].is_null() } {
+			return Ok(());
+		}
+		self.make_writable()
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
 		unsafe {
 			// This doesn't use av_frame_clone, because it masks
 			// any av_frame_ref errors by returning a null pointer.
 
-			let mut frame = Frame::empty();
+			let mut frame = Frame::try_empty()?;
 
 			match av_frame_ref(frame.as_mut_ptr(), self.as_ptr()) {
 				0 => Ok(frame),
+				// Without buffers or dimensions there is nothing to reference.
+				e if e == AVERROR(libc::EINVAL) && self.has_no_data() => self.clone_empty(),
 				e => Err(Error::from(e)),
 			}
 		}
@@ -282,19 +351,14 @@ impl Frame {
 impl Clone for Frame {
 	#[inline]
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Frame::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		self.try_clone().expect("cannot clone frame")
 	}
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		// Create the complete reference before releasing the old one. This
+		// replaces dimensions, buffers, side data and opaque_ref together.
+		self.replace_with(source.clone());
 	}
 }
 

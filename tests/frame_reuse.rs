@@ -1,0 +1,361 @@
+#![cfg(all(feature = "format", feature = "ffmpeg_5_1"))]
+
+use ffmpeg::{
+	format::{sample::Type, Pixel, Sample},
+	frame::{Audio, Video},
+	ChannelLayout,
+};
+
+const FORMAT: Sample = Sample::I16(Type::Packed);
+
+fn audio(value: i16, samples: usize) -> Audio {
+	let mut frame = Audio::new(FORMAT, samples, ChannelLayout::MONO);
+	frame.set_rate(8000);
+	frame.plane_mut::<i16>(0).fill(value);
+	frame
+}
+
+fn video(value: u8) -> Video {
+	let mut frame = Video::new(Pixel::RGB24, 32, 32);
+	frame.data_mut(0).fill(value);
+	frame
+}
+
+#[test]
+fn video_mutable_views_detach_shared_buffers() {
+	let original = video(10);
+	original.clone().data_mut(0)[0] = 200;
+	assert_eq!(original.data(0)[0], 10);
+	original.clone().plane_mut::<[u8; 3]>(0)[0] = [200; 3];
+	assert_eq!(original.data(0)[0], 10);
+}
+
+#[test]
+fn audio_mutable_views_detach_shared_buffers() {
+	let original = audio(10, 128);
+	original.clone().data_mut(0)[0] = 200;
+	assert_eq!(original.plane::<i16>(0)[0], 10);
+	original.clone().plane_mut::<i16>(0)[0] = 200;
+	assert_eq!(original.plane::<i16>(0)[0], 10);
+}
+
+#[test]
+fn copying_into_reused_frames_preserves_other_references() {
+	let original = video(10);
+	let mut dest = original.clone();
+	dest.deep_clone(&video(200));
+	assert_eq!(dest.data(0)[0], 200);
+	assert_eq!(original.data(0)[0], 10);
+	let original = audio(10, 128);
+	let mut dest = original.clone();
+	dest.clone_from(&audio(200, 128));
+	assert_eq!(dest.plane::<i16>(0)[0], 200);
+	assert_eq!(original.plane::<i16>(0)[0], 10);
+}
+
+#[cfg(feature = "resampling")]
+#[test]
+fn resampling_preserves_shared_output() {
+	use ffmpeg::software::resampler;
+
+	let spec = || (FORMAT, ChannelLayout::MONO, 8000);
+	let mut resampler = resampler(spec(), spec()).unwrap();
+	let mut output = Audio::empty();
+	resampler.run(&audio(10, 128), &mut output).unwrap();
+	let first = output.clone();
+	resampler.run(&audio(200, 128), &mut output).unwrap();
+	assert_eq!(output.plane::<i16>(0)[0], 200);
+	assert_eq!(first.plane::<i16>(0)[0], 10);
+}
+
+#[cfg(feature = "resampling")]
+#[test]
+fn flushing_preserves_shared_output() {
+	use ffmpeg::software::resampler;
+
+	// Use a real resampling delay, independent of the output's previous size.
+	let mut resampler = resampler(
+		(FORMAT, ChannelLayout::MONO, 8000),
+		(FORMAT, ChannelLayout::MONO, 16000),
+	)
+	.unwrap();
+	let mut input = audio(10, 128);
+	input.plane_mut::<i16>(0)[64..].fill(200);
+	let mut output = Audio::empty();
+	resampler.run(&input, &mut output).unwrap();
+	let first = output.clone();
+	resampler.flush(&mut output).unwrap();
+	assert!(output.samples() > 0);
+	assert_eq!(first.samples() + output.samples(), 256);
+	assert_eq!(output.plane::<i16>(0)[0], 200);
+	assert_eq!(first.plane::<i16>(0)[0], 10);
+}
+
+#[cfg(feature = "filter")]
+fn video_graph() -> ffmpeg::filter::Graph {
+	use ffmpeg::filter;
+	let mut graph = filter::Graph::new();
+	let args = "video_size=32x32:pix_fmt=rgb24:time_base=1/25:pixel_aspect=1/1";
+	graph.add(&filter::find("buffer").unwrap(), "in", args).unwrap();
+	graph.add(&filter::find("buffersink").unwrap(), "out", "").unwrap();
+	graph
+		.output("in", 0)
+		.unwrap()
+		.input("out", 0)
+		.unwrap()
+		.parse("null")
+		.unwrap();
+	graph.validate().unwrap();
+	graph
+}
+
+#[cfg(all(feature = "filter", feature = "software-scaling"))]
+#[test]
+fn scaler_reuse_preserves_queued_pictures() {
+	use ffmpeg::software::{scaler, scaling::Flags};
+
+	let mut graph = video_graph();
+	let mut scaler = scaler(Pixel::RGB24, Flags::BILINEAR, (32, 32), (32, 32)).unwrap();
+	let mut scaled = Video::empty();
+	for value in [10, 200] {
+		scaler.run(&video(value), &mut scaled).unwrap();
+		graph.get("in").unwrap().source().add(&scaled).unwrap();
+	}
+	let mut output = Video::empty();
+	for value in [10, 200] {
+		graph.get("out").unwrap().sink().frame(&mut output).unwrap();
+		assert_eq!(output.data(0)[0], value);
+	}
+}
+
+#[cfg(feature = "filter")]
+#[test]
+fn owned_submission_transfers_the_picture_and_metadata() {
+	let mut graph = video_graph();
+	let mut input = video(42);
+	input.set_opaque_ref(17u32).unwrap();
+	let data = input.data(0).as_ptr();
+	graph.get("in").unwrap().source().add_owned(input).unwrap();
+	let mut output = Video::empty();
+	graph.get("out").unwrap().sink().frame(&mut output).unwrap();
+	assert_eq!(output.data(0).as_ptr(), data);
+	assert_eq!(output.opaque_ref::<u32>(), Some(&17));
+	assert_eq!(output.data_mut(0).as_ptr(), data);
+}
+
+#[cfg(feature = "resampling")]
+mod conversion {
+	use ffmpeg::software::{resampler, resampling::Context};
+
+	use super::*;
+
+	fn converter(from: u32, to: u32) -> Context {
+		resampler((FORMAT, ChannelLayout::MONO, from), (FORMAT, ChannelLayout::MONO, to)).unwrap()
+	}
+
+	fn input(samples: usize) -> Audio {
+		let mut frame = audio(10, samples);
+		frame.set_rate(48000);
+		frame
+	}
+
+	#[test]
+	fn previous_output_does_not_limit_the_next_input() {
+		let mut context = converter(48000, 48000);
+		let mut output = Audio::empty();
+		for n in [64, 1024, 1024, 1024] {
+			context.run(&input(n), &mut output).unwrap();
+			assert_eq!(output.samples(), n);
+		}
+	}
+
+	#[test]
+	fn rate_conversion_keeps_up_with_input() {
+		for (rate, expected) in [(44100, 470400), (96000, 1024000)] {
+			let mut context = converter(48000, rate);
+			let frame = input(1024);
+			let mut output = Audio::empty();
+			let mut count = 0;
+			for _ in 0..500 {
+				context.run(&frame, &mut output).unwrap();
+				count += output.samples();
+			}
+			// A small filter delay is normal. It must not grow with each frame.
+			assert!(count.abs_diff(expected) < 64, "produced {count} samples at {rate} Hz");
+			context.flush(&mut output).unwrap();
+			assert_eq!(count + output.samples(), expected);
+		}
+	}
+
+	#[cfg(feature = "filter")]
+	#[test]
+	fn queued_resampler_outputs_keep_their_sample_counts() {
+		use ffmpeg::filter;
+
+		let mut graph = filter::Graph::new();
+		let args = "time_base=1/44100:sample_rate=44100:sample_fmt=s16:channel_layout=mono";
+		graph.add(&filter::find("abuffer").unwrap(), "in", args).unwrap();
+		graph.add(&filter::find("abuffersink").unwrap(), "out", "").unwrap();
+		graph
+			.output("in", 0)
+			.unwrap()
+			.input("out", 0)
+			.unwrap()
+			.parse("anull")
+			.unwrap();
+		graph.validate().unwrap();
+
+		let mut context = converter(48000, 44100);
+		let frame = input(1024);
+		let mut output = Audio::empty();
+		let mut filtered = Audio::empty();
+		let mut received = 0;
+		for _ in 0..500 {
+			context.run(&frame, &mut output).unwrap();
+			graph.get("in").unwrap().source().add(&output).unwrap();
+			graph.get("out").unwrap().sink().frame(&mut filtered).unwrap();
+			received += filtered.samples();
+		}
+		assert!(
+			received.abs_diff(470400) < 64,
+			"received {received} samples before flush"
+		);
+	}
+
+	#[test]
+	fn shared_zero_sample_output_can_be_reused_or_flushed() {
+		for flush in [false, true] {
+			let mut context = converter(48000, 44100);
+			let mut output = Audio::empty();
+			context.run(&input(1), &mut output).unwrap();
+			assert_eq!(output.samples(), 0);
+			let held = output.clone();
+			if flush {
+				context.flush(&mut output).unwrap();
+			}
+			else {
+				context.run(&input(1024), &mut output).unwrap();
+				assert!(output.samples() > 900);
+			}
+			assert_eq!(held.samples(), 0);
+		}
+	}
+}
+
+#[test]
+fn clone_from_replaces_the_whole_picture_and_side_data() {
+	use ffmpeg::frame::side_data::Type::SeiUnregistered;
+	let mut source = video(200);
+	source.set_opaque_ref(42u32).unwrap();
+	source.new_side_data(SeiUnregistered, 16).unwrap();
+	for mut dest in [Video::empty(), Video::new(Pixel::RGB24, 16, 16), video(10)] {
+		dest.set_opaque_ref(1u32).unwrap();
+		dest.new_side_data(SeiUnregistered, 17).unwrap();
+		for _ in 0..3 {
+			dest.clone_from(&source);
+			assert_eq!((dest.width(), dest.height()), (32, 32));
+			assert_eq!(dest.data(0)[0], 200);
+			assert_eq!(dest.opaque_ref::<u32>(), Some(&42));
+			assert_eq!(dest.side_data_iter().count(), 1);
+			assert_eq!(dest.side_data(SeiUnregistered).unwrap().data().len(), 16);
+		}
+	}
+}
+
+#[test]
+fn deep_clone_allocates_independent_pixels() {
+	let mut source = video(200);
+	source.set_opaque_ref(42u32).unwrap();
+	let mut dest = Video::empty();
+	dest.deep_clone(&source);
+	assert_eq!(dest.width(), source.width());
+	assert_eq!(dest.opaque_ref::<u32>(), Some(&42));
+	assert_ne!(dest.data(0).as_ptr(), source.data(0).as_ptr());
+	assert_eq!(dest.data(0)[0], 200);
+}
+
+#[test]
+fn audio_clone_from_replaces_size_and_samples() {
+	let source = audio(200, 128);
+	let mut dest = audio(10, 64);
+	dest.clone_from(&source);
+	assert_eq!(dest.samples(), 128);
+	assert_eq!(dest.plane::<i16>(0)[127], 200);
+}
+
+#[cfg(feature = "software-scaling")]
+#[test]
+fn scaler_reuses_unique_storage_and_preserves_output_properties() {
+	use ffmpeg::software::{scaler, scaling::Flags};
+
+	let mut scaler = scaler(Pixel::RGB24, Flags::BILINEAR, (32, 32), (32, 32)).unwrap();
+	let mut output = video(1);
+	output.set_pts(Some(42));
+	let ptr = output.data(0).as_ptr();
+	scaler.run(&video(2), &mut output).unwrap();
+	assert_eq!(ptr, output.data(0).as_ptr());
+	let held = output.clone();
+	scaler.run(&video(3), &mut output).unwrap();
+	assert_ne!(ptr, output.data(0).as_ptr());
+	assert_eq!(output.pts(), Some(42));
+	assert_eq!(held.data(0)[0], 2);
+	assert_eq!(output.data(0)[0], 3);
+}
+
+#[test]
+fn mutable_views_write_into_caller_owned_memory() {
+	let mut memory = vec![7u8; 32 * 32 * 3];
+	let mut frame = Video::empty();
+	frame.set_format(Pixel::RGB24);
+	frame.set_width(32);
+	frame.set_height(32);
+	unsafe {
+		(*frame.as_mut_ptr()).data[0] = memory.as_mut_ptr();
+		(*frame.as_mut_ptr()).linesize[0] = 96;
+	}
+	frame.data_mut(0)[0] = 99;
+	assert_eq!(unsafe { memory.as_ptr().read() }, 99);
+
+	#[cfg(feature = "software-scaling")]
+	{
+		use ffmpeg::software::{scaler, scaling::Flags};
+		let mut scaler = scaler(Pixel::RGB24, Flags::BILINEAR, (32, 32), (32, 32)).unwrap();
+		scaler.run(&video(200), &mut frame).unwrap();
+		assert_eq!(frame.data(0).as_ptr(), memory.as_ptr());
+		assert_eq!(memory[0], 200);
+	}
+}
+
+#[test]
+fn empty_frames_can_be_cloned() {
+	let mut source = Video::empty();
+	source.set_pts(Some(42));
+	let mut dest = video(10);
+	assert!(source.clone().is_empty());
+	dest.clone_from(&source);
+	assert!(dest.is_empty());
+	assert_eq!(dest.pts(), Some(42));
+	dest.deep_clone(&source);
+	assert!(dest.is_empty());
+	assert!(Audio::empty().clone().is_empty());
+}
+
+#[cfg(feature = "resampling")]
+#[test]
+fn resampled_data_has_no_allocation_slack() {
+	use ffmpeg::software::resampler;
+
+	for format in [FORMAT, Sample::F32(Type::Planar)] {
+		for n in [480, 960, 1024] {
+			let mut context = resampler(
+				(FORMAT, ChannelLayout::MONO, 8000),
+				(format, ChannelLayout::STEREO, 8000),
+			)
+			.unwrap();
+			let mut output = Audio::empty();
+			context.run(&audio(10, n), &mut output).unwrap();
+			assert_eq!(output.samples(), n);
+			assert_eq!(output.data(0).len(), n * 4);
+		}
+	}
+}

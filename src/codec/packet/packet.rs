@@ -51,17 +51,85 @@ impl Packet {
 		packet
 	}
 
+	/// Shrink the payload, leaving it unchanged on error. Prefer [Self::try_shrink].
 	#[inline]
 	pub fn shrink(&mut self, size: usize) {
+		let _ = self.try_shrink(size);
+	}
+
+	/// Truncate to `size` bytes. Equal or larger sizes are a no-op.
+	pub fn try_shrink(&mut self, size: usize) -> Result<(), Error> {
+		if size >= self.size() {
+			return Ok(());
+		}
+		// FFmpeg writes zero padding after the new end, even on shared buffers.
+		self.make_writable()?;
+		unsafe { av_shrink_packet(&mut self.0, size as c_int) };
+		Ok(())
+	}
+
+	/// Grow the payload, ignoring errors for compatibility. Prefer [Self::try_grow].
+	#[inline]
+	pub fn grow(&mut self, size: usize) {
+		let _ = self.try_grow(size);
+	}
+
+	/// Append zeroed bytes, returning FFmpeg allocation errors without truncating the size.
+	pub fn try_grow(&mut self, size: usize) -> Result<(), Error> {
+		if size == 0 {
+			return Ok(());
+		}
+		let extra = c_int::try_from(size).map_err(|_| Error::from(-libc::EINVAL))?;
+		let old = self.size();
+		// av_grow_packet can reuse shared storage when the allocation size
+		// (including padding and slack) stays the same.
+		self.make_writable()?;
 		unsafe {
-			av_shrink_packet(&mut self.0, size as c_int);
+			let result = av_grow_packet(&mut self.0, extra);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+			// FFmpeg initializes the padding but not the new payload bytes.
+			self.0.data.add(old).write_bytes(0, size);
+		}
+		Ok(())
+	}
+
+	/// Ensure that editing the payload cannot change another packet's data.
+	#[cfg(feature = "ffmpeg_4_0")]
+	pub fn make_writable(&mut self) -> Result<(), Error> {
+		// A decoder flush packet must retain its null data pointer.
+		if self.0.data.is_null() {
+			return Ok(());
+		}
+		match unsafe { av_packet_make_writable(&mut self.0) } {
+			0 => Ok(()),
+			e => Err(Error::from(e)),
 		}
 	}
 
-	#[inline]
-	pub fn grow(&mut self, size: usize) {
+	// Before FFmpeg 4.0, detach the payload without disturbing packet properties.
+	#[cfg(not(feature = "ffmpeg_4_0"))]
+	fn make_writable(&mut self) -> Result<(), Error> {
+		if self.0.data.is_null() {
+			return Ok(());
+		}
 		unsafe {
-			av_grow_packet(&mut self.0, size as c_int);
+			if !self.0.buf.is_null() && av_buffer_is_writable(self.0.buf) != 0 {
+				return Ok(());
+			}
+			let mut copy = Packet::empty();
+			let result = av_new_packet(&mut copy.0, self.0.size);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+			if self.0.size > 0 {
+				std::ptr::copy_nonoverlapping(self.0.data, copy.0.data, self.size());
+			}
+			// Both packets have the same size. Dropping copy releases the old buffer.
+			mem::swap(&mut self.0.buf, &mut copy.0.buf);
+			mem::swap(&mut self.0.data, &mut copy.0.data);
+			Ok(())
 		}
 	}
 
@@ -186,20 +254,22 @@ impl Packet {
 		}
 	}
 
+	/// Borrow the payload exclusively, copying shared storage if needed.
+	/// Returns None for missing data or if detaching the payload fails.
 	#[inline]
 	pub fn data_mut(&mut self) -> Option<&mut [u8]> {
-		unsafe {
-			if self.0.data.is_null() {
-				None
-			} else {
-				Some(slice::from_raw_parts_mut(self.0.data, self.0.size as usize))
-			}
+		if self.0.data.is_null() {
+			return None;
 		}
+		self.make_writable().ok()?;
+		unsafe { Some(slice::from_raw_parts_mut(self.0.data, self.size())) }
 	}
 
+	/// Release the current packet before reading, including on EOF or error.
 	#[inline]
 	pub fn read(&mut self, format: &mut format::context::Input) -> Result<(), Error> {
 		unsafe {
+			av_packet_unref(self.as_mut_ptr());
 			match av_read_frame(format.as_mut_ptr(), self.as_mut_ptr()) {
 				0 => Ok(()),
 				e => Err(Error::from(e)),
@@ -229,7 +299,9 @@ impl Packet {
 				return Err(Error::InvalidData);
 			}
 
-			match av_interleaved_write_frame(format.as_mut_ptr(), self.as_ptr() as *mut _) {
+			// This muxer consumes its input. Keep shared borrows of self valid.
+			let mut packet = self.try_clone()?;
+			match av_interleaved_write_frame(format.as_mut_ptr(), packet.as_mut_ptr()) {
 				1 => Ok(true),
 				0 => Ok(false),
 				e => Err(Error::from(e)),
@@ -338,10 +410,11 @@ impl Clone for Packet {
 
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
+		// av_packet_ref requires a clean destination, including opaque_ref.
+		unsafe { av_packet_unref(&mut self.0) };
 		#[cfg(feature = "ffmpeg_4_0")]
 		unsafe {
 			av_packet_ref(&mut self.0, &source.0);
-			// av_packet_make_writable(&mut self.0);
 		}
 		#[cfg(not(feature = "ffmpeg_4_0"))]
 		unsafe {
