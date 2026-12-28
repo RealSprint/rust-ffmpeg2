@@ -301,6 +301,15 @@ impl Frame {
 		}
 	}
 
+	// Detach shared buffers before a write. Memory without a reference count
+	// belongs to the caller, who expects writes to land there.
+	pub(crate) fn detach_shared(&mut self) -> Result<(), Error> {
+		if unsafe { (*self.as_ptr()).buf[0].is_null() } {
+			return Ok(());
+		}
+		self.make_writable()
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
 		let mut frame = Frame::try_empty()?;
@@ -362,11 +371,13 @@ impl Clone for Frame {
 	}
 
 	/// # Panics
-	/// Panics if allocation or copying fails, including unsupported hardware
-	/// transfers. Use `try_deep_clone` to handle the error.
+	/// Panics if creating the frame reference fails. Use `source.try_clone()`
+	/// to handle allocation errors.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		self.try_deep_clone(source).expect("cannot copy frame");
+		// Create the complete reference before releasing the old one. This
+		// replaces dimensions, buffers, side data and opaque_ref together.
+		self.replace_with(source.clone());
 	}
 }
 

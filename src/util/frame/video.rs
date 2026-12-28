@@ -311,6 +311,11 @@ impl Video {
 		}
 	}
 
+	/// Detaching shared buffers can change the stride. Call `make_writable()`
+	/// before reading `stride()` to calculate row offsets for this slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
 	#[inline]
 	pub fn plane_mut<T: Component>(&mut self, index: usize) -> &mut [T] {
 		if index >= self.planes() {
@@ -321,6 +326,7 @@ impl Video {
 			panic!("unsupported type");
 		}
 
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index] as *mut T,
@@ -343,12 +349,18 @@ impl Video {
 		}
 	}
 
+	/// Detaching shared buffers can change the stride. Call `make_writable()`
+	/// before reading `stride()` to calculate row offsets for this slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
 	#[inline]
 	pub fn data_mut(&mut self, index: usize) -> &mut [u8] {
 		if index >= self.planes() {
 			panic!("out of bounds");
 		}
 
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index],
@@ -392,7 +404,8 @@ impl Clone for Video {
 	}
 
 	/// # Panics
-	/// Panics if allocation or copying fails. Use `try_deep_clone` to handle errors.
+	/// Panics if creating the frame reference fails. Use `source.try_clone()`
+	/// to handle allocation errors.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
 		self.0.clone_from(&source.0);

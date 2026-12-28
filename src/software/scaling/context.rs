@@ -135,18 +135,24 @@ impl Context {
 		}
 
 		if output.is_empty() {
-			output.alloc(self.output.format, self.output.width, self.output.height);
-		}
-
-		if output.format() != self.output.format
+			output.set_format(self.output.format);
+			output.set_width(self.output.width);
+			output.set_height(self.output.height);
+			let result = unsafe { av_frame_get_buffer(output.as_mut_ptr(), 32) };
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+		} else if output.format() != self.output.format
 			|| output.width() != self.output.width
 			|| output.height() != self.output.height
 		{
 			return Err(Error::OutputChanged);
+		} else {
+			output.detach_shared()?;
 		}
 
 		unsafe {
-			sws_scale(
+			let result = sws_scale(
 				self.as_mut_ptr(),
 				(*input.as_ptr()).data.as_ptr() as *const *const _,
 				(*input.as_ptr()).linesize.as_ptr() as *const _,
@@ -155,6 +161,9 @@ impl Context {
 				(*output.as_mut_ptr()).data.as_ptr() as *const *mut _,
 				(*output.as_mut_ptr()).linesize.as_ptr() as *mut _,
 			);
+			if result < 0 {
+				return Err(Error::from(result));
+			}
 		}
 
 		Ok(())

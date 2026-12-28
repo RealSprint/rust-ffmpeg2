@@ -167,6 +167,11 @@ impl Audio {
 		unsafe { slice::from_raw_parts((*self.as_ptr()).data[index] as *const T, len) }
 	}
 
+	/// Detaches shared buffers before returning a mutable slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
+	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn plane_mut<T: Sample>(&mut self, index: usize) -> &mut [T] {
 		if index >= self.planes() {
@@ -182,30 +187,41 @@ impl Audio {
 		} else {
 			self.samples()
 		};
+		if len == 0 {
+			return &mut [];
+		}
+		self.detach_shared().expect("cannot make frame writable");
 		unsafe { slice::from_raw_parts_mut((*self.as_mut_ptr()).data[index] as *mut T, len) }
+	}
+
+	// FFmpeg stores the allocated capacity (including padding) in linesize[0]
+	// for every audio plane. Only the returned samples are initialized.
+	fn data_len(&self, index: usize) -> usize {
+		assert!(index < self.planes(), "out of bounds");
+		let channels = if self.is_packed() { self.channels() as usize } else { 1 };
+		let bytes = self.samples() * self.format().bytes() * channels;
+		bytes.min(unsafe { (*self.as_ptr()).linesize[0] as usize })
 	}
 
 	#[inline]
 	pub fn data(&self, index: usize) -> &[u8] {
-		if index >= self.planes() {
-			panic!("out of bounds");
-		}
-
-		unsafe { slice::from_raw_parts((*self.as_ptr()).data[index], (*self.as_ptr()).linesize[index] as usize) }
+		let len = self.data_len(index);
+		unsafe { slice::from_raw_parts((*self.as_ptr()).data[index], len) }
 	}
 
+	/// Detaches shared buffers before returning a mutable slice.
+	///
+	/// # Panics
+	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
+	/// Call `make_writable()` first to handle allocation errors.
 	#[inline]
 	pub fn data_mut(&mut self, index: usize) -> &mut [u8] {
-		if index >= self.planes() {
-			panic!("out of bounds");
+		let len = self.data_len(index);
+		if len == 0 {
+			return &mut [];
 		}
-
-		unsafe {
-			slice::from_raw_parts_mut(
-				(*self.as_mut_ptr()).data[index],
-				(*self.as_ptr()).linesize[index] as usize,
-			)
-		}
+		self.detach_shared().expect("cannot make frame writable");
+		unsafe { slice::from_raw_parts_mut((*self.as_mut_ptr()).data[index], len) }
 	}
 }
 
@@ -240,7 +256,8 @@ impl Clone for Audio {
 	}
 
 	/// # Panics
-	/// Panics if allocation or copying fails. Use `try_deep_clone` to handle errors.
+	/// Panics if creating the frame reference fails. Use `source.try_clone()`
+	/// to handle allocation errors.
 	fn clone_from(&mut self, source: &Self) {
 		self.0.clone_from(&source.0);
 	}
