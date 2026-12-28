@@ -301,6 +301,15 @@ impl Frame {
 		}
 	}
 
+	// Detach shared buffers before a write. Memory without a reference count
+	// belongs to the caller, who expects writes to land there.
+	pub(crate) fn detach_shared(&mut self) -> Result<(), Error> {
+		if unsafe { (*self.as_ptr()).buf[0].is_null() } {
+			return Ok(());
+		}
+		self.make_writable()
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
 		let mut frame = Frame::try_empty()?;
@@ -347,14 +356,7 @@ impl Clone for Frame {
 	fn clone_from(&mut self, source: &Self) {
 		// Create the complete reference before releasing the old one. This
 		// replaces dimensions, buffers, side data and opaque_ref together.
-		let mut copy = source.clone();
-		// clone_from historically copies the payload. Keep it independent
-		// because mutable views write directly into the destination.
-		let frame = unsafe { &*copy.as_ptr() };
-		if !copy.is_empty() && (frame.width > 0 || frame.nb_samples > 0) {
-			copy.make_writable().expect("cannot copy frame");
-		}
-		self.replace_with(copy);
+		self.replace_with(source.clone());
 	}
 }
 
