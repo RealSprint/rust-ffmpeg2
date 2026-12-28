@@ -160,7 +160,7 @@ impl Context {
 					next.channels() as i32,
 					(*raw).nb_samples,
 					self.output.format.into(),
-					0,
+					1, // Byte alignment excludes padding even for odd sample counts.
 				);
 				if result < 0 {
 					return Err(Error::from(result));

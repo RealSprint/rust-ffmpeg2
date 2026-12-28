@@ -346,7 +346,7 @@ fn resampled_data_has_no_allocation_slack() {
 	use ffmpeg::software::resampler;
 
 	for format in [FORMAT, Sample::F32(Type::Planar)] {
-		for n in [480, 960, 1024] {
+		for n in [480, 960, 1024, 1025] {
 			let mut context = resampler(
 				(FORMAT, ChannelLayout::MONO, 8000),
 				(format, ChannelLayout::STEREO, 8000),
