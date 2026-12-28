@@ -239,6 +239,8 @@ impl Clone for Audio {
 		Self(self.0.clone())
 	}
 
+	/// # Panics
+	/// Panics if allocation or copying fails. Use `try_deep_clone` to handle errors.
 	fn clone_from(&mut self, source: &Self) {
 		self.0.clone_from(&source.0);
 	}

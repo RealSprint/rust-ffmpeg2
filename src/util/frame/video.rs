@@ -357,10 +357,15 @@ impl Video {
 		}
 	}
 
-	/// Copy the source picture into independent pixel storage.
+	/// Replace this picture with an independent copy. Existing pixel storage
+	/// is discarded, including any binding to caller-owned memory.
+	///
+	/// # Panics
+	/// Panics if allocation or copying fails, including unsupported hardware
+	/// transfers. Use `try_deep_clone` to handle the error.
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
-		self.clone_from(source);
+		self.try_deep_clone(source).expect("cannot copy video frame");
 	}
 }
 
@@ -386,6 +391,8 @@ impl Clone for Video {
 		Self(self.0.clone())
 	}
 
+	/// # Panics
+	/// Panics if allocation or copying fails. Use `try_deep_clone` to handle errors.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
 		self.0.clone_from(&source.0);

@@ -133,3 +133,48 @@ fn empty_frames_can_be_cloned() {
 	assert!(copy.is_empty());
 	assert_eq!(copy.channel_layout(), ChannelLayout::STEREO);
 }
+
+#[test]
+fn unsupported_surface_copy_preserves_destination() {
+	// Refcounted hardware formats without a device cannot allocate a surface.
+	// Model both descriptor-backed and data[3]-only frames without a GPU.
+	for (format, index) in [(Pixel::DRM_PRIME, 0), (Pixel::VAAPI, 3)] {
+		let mut source = Video::empty();
+		source.set_format(format);
+		source.set_width(32);
+		source.set_height(32);
+		unsafe {
+			let frame = &mut *source.as_mut_ptr();
+			frame.buf[0] = ffmpeg::ffi::av_buffer_allocz(64);
+			assert!(!frame.buf[0].is_null());
+			frame.data[index] = (*frame.buf[0]).data;
+		}
+		source.set_opaque_ref(42u32).unwrap();
+		let mut dest = video(10);
+		dest.set_opaque_ref(1u32).unwrap();
+		let pixels = dest.data(0).as_ptr();
+		assert!(source.try_clone().is_ok());
+		assert!(dest.try_deep_clone(&source).is_err());
+		assert_eq!(dest.data(0).as_ptr(), pixels);
+		assert_eq!(dest.data(0)[0], 10);
+		assert_eq!(dest.opaque_ref::<u32>(), Some(&1));
+		assert_eq!(source.opaque_ref::<u32>(), Some(&42));
+	}
+}
+
+#[test]
+fn deep_clone_replaces_caller_storage_without_writing_to_it() {
+	let mut pixels = vec![1u8; 32 * 32 * 3];
+	let mut dest = Video::empty();
+	dest.set_format(Pixel::RGB24);
+	dest.set_width(32);
+	dest.set_height(32);
+	unsafe {
+		(*dest.as_mut_ptr()).data[0] = pixels.as_mut_ptr();
+		(*dest.as_mut_ptr()).linesize[0] = 96;
+	}
+	dest.try_deep_clone(&video(200)).unwrap();
+	assert_ne!(dest.data(0).as_ptr(), pixels.as_ptr());
+	assert_eq!(dest.data(0)[0], 200);
+	assert!(pixels.iter().all(|&byte| byte == 1));
+}
