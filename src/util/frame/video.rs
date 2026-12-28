@@ -311,11 +311,6 @@ impl Video {
 		}
 	}
 
-	/// Detaching shared buffers can change the stride. Call `make_writable()`
-	/// before reading `stride()` to calculate row offsets for this slice.
-	///
-	/// # Panics
-	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
 	#[inline]
 	pub fn plane_mut<T: Component>(&mut self, index: usize) -> &mut [T] {
 		if index >= self.planes() {
@@ -326,7 +321,6 @@ impl Video {
 			panic!("unsupported type");
 		}
 
-		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index] as *mut T,
@@ -349,18 +343,12 @@ impl Video {
 		}
 	}
 
-	/// Detaching shared buffers can change the stride. Call `make_writable()`
-	/// before reading `stride()` to calculate row offsets for this slice.
-	///
-	/// # Panics
-	/// Panics on invalid access or if FFmpeg cannot make the frame writable.
 	#[inline]
 	pub fn data_mut(&mut self, index: usize) -> &mut [u8] {
 		if index >= self.planes() {
 			panic!("out of bounds");
 		}
 
-		self.detach_shared().expect("cannot make frame writable");
 		unsafe {
 			slice::from_raw_parts_mut(
 				(*self.as_mut_ptr()).data[index],
@@ -372,11 +360,7 @@ impl Video {
 	/// Copy the source picture into independent pixel storage.
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
-		let mut copy = source.0.clone();
-		if !copy.is_empty() {
-			copy.make_writable().expect("cannot copy video frame");
-		}
-		self.0.replace_with(copy);
+		self.clone_from(source);
 	}
 }
 
