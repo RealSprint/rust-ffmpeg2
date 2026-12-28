@@ -10,6 +10,8 @@ pub mod image;
 pub mod interrupt;
 pub mod mathematics;
 pub mod media;
+#[cfg(feature = "ffmpeg_4_0")]
+mod opaque;
 pub mod option;
 pub mod picture;
 pub mod range;

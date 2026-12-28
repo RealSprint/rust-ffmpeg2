@@ -37,6 +37,8 @@ pub enum Type {
 
 	#[cfg(feature = "ffmpeg_4_1")]
 	S12MTimecode,
+	#[cfg(feature = "ffmpeg_4_4")]
+	SeiUnregistered,
 
 	OTHER(i32),
 }
@@ -80,6 +82,8 @@ impl From<AVFrameSideDataType> for Type {
 			AV_FRAME_DATA_QP_TABLE_DATA => Type::QpTableData,
 			#[cfg(feature = "ffmpeg_4_1")]
 			AV_FRAME_DATA_S12M_TIMECODE => Type::S12MTimecode,
+			#[cfg(feature = "ffmpeg_4_4")]
+			AV_FRAME_DATA_SEI_UNREGISTERED => Type::SeiUnregistered,
 
 			value => Type::OTHER(value as i32),
 		}
@@ -118,6 +122,8 @@ impl From<Type> for AVFrameSideDataType {
 
 			#[cfg(feature = "ffmpeg_4_1")]
 			Type::S12MTimecode => AV_FRAME_DATA_S12M_TIMECODE,
+			#[cfg(feature = "ffmpeg_4_4")]
+			Type::SeiUnregistered => AV_FRAME_DATA_SEI_UNREGISTERED,
 			Type::OTHER(value) => unsafe { transmute(value) },
 		}
 	}
@@ -131,6 +137,9 @@ pub struct SideData<'a> {
 
 impl<'a> SideData<'a> {
 	#[inline(always)]
+	/// # Safety
+	/// The entry and its initialized payload must remain valid and immutable
+	/// for the lifetime of every view borrowed from the owning frame.
 	pub unsafe fn wrap(ptr: *mut AVFrameSideData) -> Self {
 		SideData {
 			ptr,
@@ -156,8 +165,15 @@ impl<'a> SideData<'a> {
 	}
 
 	#[inline]
-	pub fn data(&self) -> &[u8] {
-		unsafe { slice::from_raw_parts((*self.as_ptr()).data, (*self.as_ptr()).size as usize) }
+	pub fn data(&self) -> &'a [u8] {
+		// The frame owns the payload, independently of this temporary view.
+		unsafe {
+			let side = &*self.as_ptr();
+			if side.data.is_null() || side.size == 0 || side.size as usize > isize::MAX as usize {
+				return &[];
+			}
+			slice::from_raw_parts(side.data, side.size as usize)
+		}
 	}
 
 	#[inline]

@@ -18,17 +18,21 @@ impl<'a> Source<'a> {
 		unsafe { av_buffersrc_get_nb_failed_requests(self.ctx.as_ptr() as *mut _) as usize }
 	}
 
-	pub fn add(&mut self, frame: &Frame) -> Result<(), Error> {
-		unsafe {
-			match av_buffersrc_add_frame(self.ctx.as_mut_ptr(), frame.as_ptr() as *mut _) {
-				0 => Ok(()),
-				e => Err(Error::from(e)),
-			}
+	/// Transfer a reference-counted frame to the graph, leaving it empty on
+	/// success. FFmpeg copies non-reference-counted data. To retain a frame,
+	/// submit a mutable clone instead.
+	pub fn add(&mut self, frame: &mut Frame) -> Result<(), Error> {
+		match unsafe { av_buffersrc_add_frame(self.ctx.as_mut_ptr(), frame.as_mut_ptr()) } {
+			0 => Ok(()),
+			e => Err(Error::from(e)),
 		}
 	}
 
 	pub fn flush(&mut self) -> Result<(), Error> {
-		unsafe { self.add(&Frame::wrap(ptr::null_mut())) }
+		match unsafe { av_buffersrc_add_frame(self.ctx.as_mut_ptr(), ptr::null_mut()) } {
+			0 => Ok(()),
+			e => Err(Error::from(e)),
+		}
 	}
 
 	pub fn close(&mut self, pts: i64) -> Result<(), Error> {

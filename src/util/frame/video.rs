@@ -357,12 +357,15 @@ impl Video {
 		}
 	}
 
+	/// Replace this picture with an independent copy. Existing pixel storage
+	/// is discarded, including any binding to caller-owned memory.
+	///
+	/// # Panics
+	/// Panics if allocation or copying fails, including unsupported hardware
+	/// transfers. Use `try_deep_clone` to handle the error.
 	#[inline]
 	pub fn deep_clone(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		self.try_deep_clone(source).expect("cannot copy video frame");
 	}
 }
 
@@ -385,19 +388,14 @@ impl DerefMut for Video {
 impl Clone for Video {
 	#[inline]
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Video::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		Self(self.0.clone())
 	}
 
+	/// # Panics
+	/// Panics if allocation or copying fails. Use `try_deep_clone` to handle errors.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		self.0.clone_from(&source.0);
 	}
 }
 

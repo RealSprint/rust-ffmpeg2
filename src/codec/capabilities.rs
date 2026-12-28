@@ -10,6 +10,8 @@ bitflags! {
 		const DR1                 = AV_CODEC_CAP_DR1;
 		#[cfg(not(feature = "ffmpeg_6_0"))]
 		const TRUNCATED           = AV_CODEC_CAP_TRUNCATED;
+		#[cfg(feature = "ffmpeg_4_2")]
+		const ENCODER_REORDERED_OPAQUE = AV_CODEC_CAP_ENCODER_REORDERED_OPAQUE;
 		const DELAY               = AV_CODEC_CAP_DELAY;
 		const SMALL_LAST_FRAME    = AV_CODEC_CAP_SMALL_LAST_FRAME;
 		#[cfg(not(feature = "ffmpeg_8_0"))]

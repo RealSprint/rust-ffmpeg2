@@ -77,9 +77,12 @@ impl Context {
 		}
 	}
 
+	/// Release the previous output before receiving, even if no packet is ready.
 	pub fn receive_packet<P: packet::Mut>(&mut self, packet: &mut P) -> Result<(), Error> {
 		unsafe {
-			match av_bsf_receive_packet(self.as_mut_ptr(), packet.as_mut_ptr()) {
+			let output = packet.as_mut_ptr();
+			av_packet_unref(output);
+			match av_bsf_receive_packet(self.as_mut_ptr(), output) {
 				e if e < 0 => Err(Error::from(e)),
 				_ => Ok(()),
 			}

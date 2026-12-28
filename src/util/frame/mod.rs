@@ -40,12 +40,15 @@ impl Frame {
 
 	#[inline(always)]
 	pub fn empty() -> Self {
-		unsafe {
-			Frame {
-				ptr: av_frame_alloc(),
-				_own: true,
-			}
+		Self::try_empty().expect("cannot allocate frame")
+	}
+
+	pub(crate) fn try_empty() -> Result<Self, Error> {
+		let ptr = unsafe { av_frame_alloc() };
+		if ptr.is_null() {
+			return Err(Error::from(-libc::ENOMEM));
 		}
+		Ok(Frame { ptr, _own: true })
 	}
 
 	#[inline(always)]
@@ -205,6 +208,31 @@ impl Frame {
 		}
 	}
 
+	/// Iterate in frame order, including multiple entries of the same kind.
+	/// Payloads can outlive the iterator while the frame remains borrowed.
+	///
+	/// ```
+	/// # #[cfg(feature = "ffmpeg_4_4")]
+	/// fn uuids(frame: &ffmpeg::Frame) -> Vec<&[u8]> {
+	///     frame.side_data_iter()
+	///         .filter(|side| side.kind() == ffmpeg::frame::side_data::Type::SeiUnregistered)
+	///         .map(|side| side.data())
+	///         .filter(|bytes| bytes.len() >= 16)
+	///         .collect()
+	/// }
+	/// ```
+	pub fn side_data_iter(&self) -> impl Iterator<Item = SideData<'_>> {
+		// The frame owns the array and entries for the entire shared borrow.
+		let frame = unsafe { &*self.as_ptr() };
+		(0..frame.nb_side_data).filter_map(move |index| unsafe {
+			if frame.side_data.is_null() {
+				return None;
+			}
+			let ptr = *frame.side_data.add(index as usize);
+			(!ptr.is_null()).then(|| SideData::wrap(ptr))
+		})
+	}
+
 	#[inline]
 	pub fn side_data(&self, kind: side_data::Type) -> Option<SideData<'_>> {
 		unsafe {
@@ -224,15 +252,17 @@ impl Frame {
 			#[cfg(feature = "ffmpeg_5_0")]
 			let size = size as libc::size_t;
 			#[cfg(not(feature = "ffmpeg_5_0"))]
-			let size = size as libc::c_int;
+			let size = libc::c_int::try_from(size).ok()?;
 
 			let ptr = av_frame_new_side_data(self.as_mut_ptr(), kind.into(), size);
-
 			if ptr.is_null() {
-				None
-			} else {
-				Some(SideData::wrap(ptr))
+				return None;
 			}
+			// SideData::data exposes the new allocation as initialized bytes.
+			if size != 0 {
+				(*ptr).data.write_bytes(0, size as usize);
+			}
+			Some(SideData::wrap(ptr))
 		}
 	}
 
@@ -263,38 +293,80 @@ impl Frame {
 		}
 	}
 
+	// Preserve the AVFrame address, including when wrapping a caller-owned frame.
+	pub(crate) fn replace_with(&mut self, mut next: Frame) {
+		unsafe {
+			av_frame_unref(self.as_mut_ptr());
+			av_frame_move_ref(self.as_mut_ptr(), next.as_mut_ptr());
+		}
+	}
+
 	#[inline]
 	pub fn try_clone(&self) -> Result<Self, Error> {
+		let mut frame = Frame::try_empty()?;
 		unsafe {
-			// This doesn't use av_frame_clone, because it masks
-			// any av_frame_ref errors by returning a null pointer.
-
-			let mut frame = Frame::empty();
-
-			match av_frame_ref(frame.as_mut_ptr(), self.as_ptr()) {
-				0 => Ok(frame),
-				e => Err(Error::from(e)),
+			let (dst, src) = (frame.as_mut_ptr(), self.as_ptr());
+			let result = if self.is_empty() && (*src).buf[0].is_null() {
+				// av_frame_ref tries to allocate pixels/samples for an empty frame.
+				// Copy its layout explicitly, since copy_props skips layout fields.
+				(*dst).format = (*src).format;
+				(*dst).width = (*src).width;
+				(*dst).height = (*src).height;
+				(*dst).nb_samples = (*src).nb_samples;
+				#[cfg(feature = "ffmpeg_5_1")]
+				{
+					let result = av_channel_layout_copy(&mut (*dst).ch_layout, &(*src).ch_layout);
+					if result < 0 {
+						return Err(Error::from(result));
+					}
+				}
+				#[cfg(not(feature = "ffmpeg_7_0"))]
+				{
+					(*dst).channels = (*src).channels;
+					(*dst).channel_layout = (*src).channel_layout;
+				}
+				av_frame_copy_props(dst, src)
+			} else {
+				av_frame_ref(dst, src)
+			};
+			if result < 0 {
+				return Err(Error::from(result));
 			}
 		}
+		Ok(frame)
+	}
+
+	/// Replace this frame with an independent copy of the source payload and
+	/// its properties. This releases the old frame and leaves any
+	/// caller-owned storage untouched. On error the destination is unchanged.
+	///
+	/// Hardware copies may require an available surface and backend support.
+	/// Use `source.try_clone()` to share a surface without copying it.
+	pub fn try_deep_clone(&mut self, source: &Self) -> Result<(), Error> {
+		let mut copy = source.try_clone()?;
+		let frame = unsafe { &*copy.as_ptr() };
+		// Hardware surfaces can use data[3] alone. A zero-sample audio
+		// frame has no payload to copy and cannot be made writable.
+		if !frame.buf[0].is_null() && (frame.width > 0 || frame.nb_samples > 0) {
+			copy.make_writable()?;
+		}
+		self.replace_with(copy);
+		Ok(())
 	}
 }
 
 impl Clone for Frame {
 	#[inline]
 	fn clone(&self) -> Self {
-		unsafe {
-			let mut frame = Frame::wrap(av_frame_clone(self.as_ptr()));
-			frame._own = true;
-			frame
-		}
+		self.try_clone().expect("cannot clone frame")
 	}
 
+	/// # Panics
+	/// Panics if allocation or copying fails, including unsupported hardware
+	/// transfers. Use `try_deep_clone` to handle the error.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
-		unsafe {
-			av_frame_copy(self.as_mut_ptr(), source.as_ptr());
-			av_frame_copy_props(self.as_mut_ptr(), source.as_ptr());
-		}
+		self.try_deep_clone(source).expect("cannot copy frame");
 	}
 }
 
