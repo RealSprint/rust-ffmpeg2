@@ -344,6 +344,24 @@ impl Frame {
 		}
 		Ok(frame)
 	}
+
+	/// Replace this frame with an independent copy of the source payload and
+	/// its properties. This releases the old frame and leaves any
+	/// caller-owned storage untouched. On error the destination is unchanged.
+	///
+	/// Hardware copies may require an available surface and backend support.
+	/// Use `source.try_clone()` to share a surface without copying it.
+	pub fn try_deep_clone(&mut self, source: &Self) -> Result<(), Error> {
+		let mut copy = source.try_clone()?;
+		let frame = unsafe { &*copy.as_ptr() };
+		// Hardware surfaces can use data[3] alone. A zero-sample audio
+		// frame has no payload to copy and cannot be made writable.
+		if !frame.buf[0].is_null() && (frame.width > 0 || frame.nb_samples > 0) {
+			copy.make_writable()?;
+		}
+		self.replace_with(copy);
+		Ok(())
+	}
 }
 
 impl Clone for Frame {
@@ -352,6 +370,9 @@ impl Clone for Frame {
 		self.try_clone().expect("cannot clone frame")
 	}
 
+	/// # Panics
+	/// Panics if creating the frame reference fails. Use `source.try_clone()`
+	/// to handle allocation errors.
 	#[inline]
 	fn clone_from(&mut self, source: &Self) {
 		// Create the complete reference before releasing the old one. This

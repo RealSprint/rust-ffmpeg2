@@ -255,6 +255,9 @@ impl Clone for Audio {
 		Self(self.0.clone())
 	}
 
+	/// # Panics
+	/// Panics if creating the frame reference fails. Use `source.try_clone()`
+	/// to handle allocation errors.
 	fn clone_from(&mut self, source: &Self) {
 		self.0.clone_from(&source.0);
 	}
