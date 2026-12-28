@@ -135,7 +135,7 @@ impl Transcoder {
 		}
 	}
 
-	fn add_frame_to_filter(&mut self, frame: &ffmpeg::Frame) {
+	fn add_frame_to_filter(&mut self, frame: &mut ffmpeg::Frame) {
 		self.filter.get("in").unwrap().source().add(frame).unwrap();
 	}
 
@@ -164,7 +164,7 @@ impl Transcoder {
 		while self.decoder.receive_frame(&mut decoded).is_ok() {
 			let timestamp = decoded.timestamp();
 			decoded.set_pts(timestamp);
-			self.add_frame_to_filter(&decoded);
+			self.add_frame_to_filter(&mut decoded);
 			self.get_and_process_filtered_frames(octx);
 		}
 	}

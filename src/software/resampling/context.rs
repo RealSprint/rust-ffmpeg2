@@ -122,53 +122,44 @@ impl Context {
 		}
 	}
 
-	/// Convert the input into a freshly sized output frame. The previous
-	/// output's sample count does not limit how many samples can be emitted.
-	/// On success this replaces the entire output, including any old metadata.
-	///
-	/// The output can hold more samples than the input, even if `output` was
-	/// preallocated. Split it before sending it to an encoder with a fixed
-	/// frame size, such as AAC.
+	/// Convert into the supplied buffer, or allocate space for the input
+	/// sample count if empty. FFmpeg buffers excess samples for later calls.
+	/// When reusing a populated frame its sample count is the output limit.
 	pub fn run(&mut self, input: &frame::Audio, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
 		self.convert(Some(input), output)
 	}
 
-	/// Drain delayed samples into a fresh frame, even after a zero-sample output.
+	/// Drain buffered samples into the supplied output.
 	pub fn flush(&mut self, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
 		self.convert(None, output)
 	}
 
 	fn convert(&mut self, input: Option<&frame::Audio>, output: &mut frame::Audio) -> Result<Option<Delay>, Error> {
-		// With no backing buffer, swr_convert_frame allocates for the current
-		// rate ratio and delay. A populated frame's nb_samples is a hard cap.
-		let mut next = frame::Audio(frame::Frame::try_empty()?);
-		next.set_rate(self.output.rate);
-		next.set_format(self.output.format);
-		next.set_channel_layout(self.output.channel_layout.clone());
-		unsafe {
-			let input = input.map_or(ptr::null(), |frame| frame.as_ptr());
-			let result = swr_convert_frame(self.as_mut_ptr(), next.as_mut_ptr(), input);
-			if result < 0 {
-				return Err(Error::from(result));
-			}
-			// FFmpeg allocates room for a few extra samples. Leave them out of
-			// the line size, which is the length of Audio::data.
-			let raw = next.as_mut_ptr();
-			if (*raw).nb_samples > 0 {
-				let result = av_samples_get_buffer_size(
-					&mut (*raw).linesize[0],
-					next.channels() as i32,
-					(*raw).nb_samples,
-					self.output.format.into(),
-					1, // Byte alignment excludes padding even for odd sample counts.
-				);
+		// A zero-sample result cannot be made writable by av_frame_make_writable.
+		if !output.is_empty() && output.samples() == 0 {
+			unsafe { av_frame_unref(output.as_mut_ptr()) };
+		}
+		output.set_rate(self.output.rate);
+		if output.is_empty() {
+			output.set_format(self.output.format);
+			output.set_channel_layout(self.output.channel_layout.clone());
+			if let Some(input) = input {
+				output.set_samples(input.samples());
+				let result = unsafe { av_frame_get_buffer(output.as_mut_ptr(), 0) };
 				if result < 0 {
 					return Err(Error::from(result));
 				}
 			}
+		} else {
+			output.detach_shared()?;
 		}
-		output.replace_with(next.0);
-		Ok(self.delay())
+		unsafe {
+			let input = input.map_or(ptr::null(), |frame| frame.as_ptr());
+			match swr_convert_frame(self.as_mut_ptr(), output.as_mut_ptr(), input) {
+				0 => Ok(self.delay()),
+				e => Err(Error::from(e)),
+			}
+		}
 	}
 }
 

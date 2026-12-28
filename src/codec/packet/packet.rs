@@ -292,16 +292,16 @@ impl Packet {
 		}
 	}
 
+	/// Transfer the packet to the muxer. Once submitted, it is empty even
+	/// if the muxer returns an error. Write a clone to retain the original.
 	#[inline]
-	pub fn write_interleaved(&self, format: &mut format::context::Output) -> Result<bool, Error> {
+	pub fn write_interleaved(&mut self, format: &mut format::context::Output) -> Result<bool, Error> {
 		unsafe {
 			if self.is_empty() {
 				return Err(Error::InvalidData);
 			}
 
-			// This muxer consumes its input. Keep shared borrows of self valid.
-			let mut packet = self.try_clone()?;
-			match av_interleaved_write_frame(format.as_mut_ptr(), packet.as_mut_ptr()) {
+			match av_interleaved_write_frame(format.as_mut_ptr(), self.as_mut_ptr()) {
 				1 => Ok(true),
 				0 => Ok(false),
 				e => Err(Error::from(e)),

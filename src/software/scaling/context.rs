@@ -134,34 +134,24 @@ impl Context {
 			return Err(Error::InputChanged);
 		}
 
-		if !output.is_empty()
-			&& (output.format() != self.output.format
-				|| output.width() != self.output.width
-				|| output.height() != self.output.height)
+		if output.is_empty() {
+			output.set_format(self.output.format);
+			output.set_width(self.output.width);
+			output.set_height(self.output.height);
+			let result = unsafe { av_frame_get_buffer(output.as_mut_ptr(), 32) };
+			if result < 0 {
+				return Err(Error::from(result));
+			}
+		} else if output.format() != self.output.format
+			|| output.width() != self.output.width
+			|| output.height() != self.output.height
 		{
 			return Err(Error::OutputChanged);
+		} else {
+			output.detach_shared()?;
 		}
 
 		unsafe {
-			// Scaling overwrites every pixel. Keep output properties but avoid
-			// copying the previous picture when the graph still references it.
-			// Memory without a reference count belongs to the caller: write into it.
-			let shared = !(*output.as_ptr()).buf[0].is_null() && av_frame_is_writable(output.as_mut_ptr()) == 0;
-			if output.is_empty() || shared {
-				let mut next = frame::Video(frame::Frame::try_empty()?);
-				next.set_format(self.output.format);
-				next.set_width(self.output.width);
-				next.set_height(self.output.height);
-				let result = av_frame_get_buffer(next.as_mut_ptr(), 32);
-				if result < 0 {
-					return Err(Error::from(result));
-				}
-				let result = av_frame_copy_props(next.as_mut_ptr(), output.as_ptr());
-				if result < 0 {
-					return Err(Error::from(result));
-				}
-				output.replace_with(next.0);
-			}
 			let result = sws_scale(
 				self.as_mut_ptr(),
 				(*input.as_ptr()).data.as_ptr() as *const *const _,

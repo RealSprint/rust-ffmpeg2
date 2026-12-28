@@ -4,12 +4,33 @@ use std::sync::Arc;
 
 use ffmpeg::{format, Packet};
 
+// Four silent mono samples in an 8 kHz PCM WAV.
+const WAV: &str = "data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAAAAAAAA==";
+
+#[test]
+fn interleaved_write_transfers_the_packet() {
+	let mut input = format::input(WAV).unwrap();
+	let wav = format::output::by_name("wav").next().unwrap();
+	let mut output = format::io::output(std::io::sink(), wav).unwrap();
+	output
+		.add_stream()
+		.unwrap()
+		.set_parameters(input.stream(0).unwrap().parameters());
+	output.write_header().unwrap();
+	let mut packet = Packet::empty();
+	packet.read(&mut input).unwrap();
+	packet.set_opaque_ref(42u32).unwrap();
+	let original = packet.try_clone().unwrap();
+	packet.write_interleaved(&mut output).unwrap();
+	assert!(packet.data().is_none());
+	assert!(packet.opaque_ref::<u32>().is_none());
+	assert_eq!(original.opaque_ref::<u32>(), Some(&42));
+	output.write_trailer().unwrap();
+}
+
 #[test]
 fn read_releases_previous_packet() {
-	// Four silent mono samples in an 8 kHz PCM WAV.
-	let mut input =
-		format::input("data:audio/wav;base64,UklGRiwAAABXQVZFZm10IBAAAAABAAEAQB8AAIA+AAACABAAZGF0YQgAAAAAAAAAAAAAAA==")
-			.unwrap();
+	let mut input = format::input(WAV).unwrap();
 	let mut packet = Packet::copy(b"old");
 	let marker = Arc::new(());
 	packet.set_opaque_ref(marker.clone()).unwrap();
@@ -53,8 +74,11 @@ mod sink {
 			frame.set_rate(8000);
 			frame.data_mut(0).fill(0);
 			frame.set_opaque_ref(marker.clone()).unwrap();
-			graph.get("in").unwrap().source().add(&frame).unwrap();
-			assert!(frame.opaque_ref::<Arc<()>>().is_some());
+			graph.get("in").unwrap().source().add(&mut frame).unwrap();
+			assert!(frame.is_empty());
+			// The sink must release a populated destination independently of add.
+			frame = Audio::new(Sample::I16(Type::Packed), 128, ChannelLayout::MONO);
+			frame.set_opaque_ref(marker.clone()).unwrap();
 			let mut output = graph.get("out").unwrap();
 			let mut sink = output.sink();
 			if samples {

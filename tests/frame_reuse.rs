@@ -83,6 +83,7 @@ fn flushing_preserves_shared_output() {
 	input.plane_mut::<i16>(0)[64..].fill(200);
 	let mut output = Audio::empty();
 	resampler.run(&input, &mut output).unwrap();
+	assert_eq!(output.samples(), 128);
 	let first = output.clone();
 	resampler.flush(&mut output).unwrap();
 	assert!(output.samples() > 0);
@@ -119,7 +120,7 @@ fn scaler_reuse_preserves_queued_pictures() {
 	let mut scaled = Video::empty();
 	for value in [10, 200] {
 		scaler.run(&video(value), &mut scaled).unwrap();
-		graph.get("in").unwrap().source().add(&scaled).unwrap();
+		graph.get("in").unwrap().source().add(&mut scaled).unwrap();
 	}
 	let mut output = Video::empty();
 	for value in [10, 200] {
@@ -130,12 +131,15 @@ fn scaler_reuse_preserves_queued_pictures() {
 
 #[cfg(feature = "filter")]
 #[test]
-fn owned_submission_transfers_the_picture_and_metadata() {
+fn submission_transfers_the_picture_and_metadata() {
 	let mut graph = video_graph();
 	let mut input = video(42);
 	input.set_opaque_ref(17u32).unwrap();
 	let data = input.data(0).as_ptr();
-	graph.get("in").unwrap().source().add_owned(input).unwrap();
+	graph.get("in").unwrap().source().add(&mut input).unwrap();
+	assert!(input.is_empty());
+	assert!(input.opaque_ref::<u32>().is_none());
+	graph.get("in").unwrap().source().flush().unwrap();
 	let mut output = Video::empty();
 	graph.get("out").unwrap().sink().frame(&mut output).unwrap();
 	assert_eq!(output.data(0).as_ptr(), data);
@@ -160,31 +164,15 @@ mod conversion {
 	}
 
 	#[test]
-	fn previous_output_does_not_limit_the_next_input() {
+	fn preallocated_output_keeps_its_limit_and_timestamp() {
 		let mut context = converter(48000, 48000);
-		let mut output = Audio::empty();
-		for n in [64, 1024, 1024, 1024] {
-			context.run(&input(n), &mut output).unwrap();
-			assert_eq!(output.samples(), n);
-		}
-	}
-
-	#[test]
-	fn rate_conversion_keeps_up_with_input() {
-		for (rate, expected) in [(44100, 470400), (96000, 1024000)] {
-			let mut context = converter(48000, rate);
-			let frame = input(1024);
-			let mut output = Audio::empty();
-			let mut count = 0;
-			for _ in 0..500 {
-				context.run(&frame, &mut output).unwrap();
-				count += output.samples();
-			}
-			// A small filter delay is normal. It must not grow with each frame.
-			assert!(count.abs_diff(expected) < 64, "produced {count} samples at {rate} Hz");
-			context.flush(&mut output).unwrap();
-			assert_eq!(count + output.samples(), expected);
-		}
+		let mut output = input(64);
+		output.set_pts(Some(42));
+		context.run(&input(128), &mut output).unwrap();
+		assert_eq!(output.samples(), 64);
+		assert_eq!(output.pts(), Some(42));
+		context.flush(&mut output).unwrap();
+		assert_eq!(output.samples(), 64);
 	}
 
 	#[cfg(feature = "filter")]
@@ -212,7 +200,8 @@ mod conversion {
 		let mut received = 0;
 		for _ in 0..500 {
 			context.run(&frame, &mut output).unwrap();
-			graph.get("in").unwrap().source().add(&output).unwrap();
+			graph.get("in").unwrap().source().add(&mut output).unwrap();
+			assert!(output.is_empty());
 			graph.get("out").unwrap().sink().frame(&mut filtered).unwrap();
 			received += filtered.samples();
 		}
@@ -220,6 +209,8 @@ mod conversion {
 			received.abs_diff(470400) < 64,
 			"received {received} samples before flush"
 		);
+		context.flush(&mut output).unwrap();
+		assert_eq!(received + output.samples(), 470400);
 	}
 
 	#[test]
@@ -229,7 +220,9 @@ mod conversion {
 			let mut output = Audio::empty();
 			context.run(&input(1), &mut output).unwrap();
 			assert_eq!(output.samples(), 0);
+			assert!(output.data(0).is_empty());
 			let held = output.clone();
+			assert!(output.data_mut(0).is_empty());
 			if flush {
 				context.flush(&mut output).unwrap();
 			}
@@ -337,7 +330,11 @@ fn empty_frames_can_be_cloned() {
 	assert_eq!(dest.pts(), Some(42));
 	dest.deep_clone(&source);
 	assert!(dest.is_empty());
-	assert!(Audio::empty().clone().is_empty());
+	let mut audio = Audio::empty();
+	audio.set_channel_layout(ChannelLayout::STEREO);
+	let copy = audio.clone();
+	assert!(copy.is_empty());
+	assert_eq!(copy.channel_layout(), ChannelLayout::STEREO);
 }
 
 #[cfg(feature = "resampling")]
@@ -356,6 +353,9 @@ fn resampled_data_has_no_allocation_slack() {
 			context.run(&audio(10, n), &mut output).unwrap();
 			assert_eq!(output.samples(), n);
 			assert_eq!(output.data(0).len(), n * 4);
+			if format.is_planar() {
+				assert_eq!(output.data_mut(1).len(), n * 4);
+			}
 		}
 	}
 }

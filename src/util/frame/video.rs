@@ -408,12 +408,6 @@ impl Clone for Video {
 	}
 }
 
-impl From<Video> for Frame {
-	fn from(frame: Video) -> Self {
-		frame.0
-	}
-}
-
 impl From<Frame> for Video {
 	#[inline]
 	fn from(frame: Frame) -> Self {
